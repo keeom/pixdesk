@@ -1,24 +1,69 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import AppShell from '../components/AppShell';
 import CollapsiblePanel from '../components/CollapsiblePanel';
+import ColorPicker from '../components/ColorPicker';
+import ElementsPanel from '../components/ElementsPanel';
+import MediaPanel from '../components/MediaPanel';
+import OverlayLayer from '../components/OverlayLayer';
+import TextCanvas from '../components/TextCanvas';
+import TextPanel from '../components/TextPanel';
 import VolumeEnvelope from '../components/VolumeEnvelope';
 import {
   ASPECTS,
   EXPORT_QUALITIES,
+  IMAGE_ACCEPT,
+  IMAGE_MAX_DURATION,
+  OVERLAY_MAX_WIDTH,
+  OVERLAY_MIN_DURATION,
+  OVERLAY_MIN_WIDTH,
+  PAGE_DRAG_TYPE,
+  SESSION_IMAGE_TYPE,
   captureVideoFrame,
+  clampOverlay,
   formatTime,
+  makeImagePageFromFile,
   makeMusicFromFile,
+  makeOverlayFromElement,
+  makeOverlayFromFile,
+  makeOverlayFromText,
   makePageFromFile,
+  mediaKind,
   defaultVolumeKeyframes,
   musicClipDuration,
   musicGainAt,
   normalizeVolumeKeyframes,
+  overlayRange,
+  overlayVisibleAt,
   pageAtTime,
   pageDuration,
+  pageStart,
+  scaleAroundCenter,
+  textFontSize,
+  textOverlayWidth,
   totalDuration,
+  updateTextOverlay,
 } from '../lib/videoProject';
+import { ELEMENT_COLORS, ELEMENT_DRAG_TYPE, elementUrl, getElement, rasterizeElement } from '../lib/elements';
+import { loadTextFont, rasterizeText } from '../lib/textOverlay';
+import { dataUrlToBlob } from '../lib/imageHandoff';
+import { getHistoryItem } from '../lib/sessionImageHistory';
 
-const PX_PER_SEC = 48;
+/** Timeline scale in pixels per second. */
+const DEFAULT_SCALE = 48;
+const MIN_SCALE = 0.5;
+const MAX_SCALE = 200;
+const TIMELINE_PAD = 40;
+const TICK_STEPS = [1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 1800, 3600];
+
+function clampScale(value) {
+  return Math.min(MAX_SCALE, Math.max(MIN_SCALE, value));
+}
+
+function formatTick(seconds) {
+  if (seconds < 60) return `${seconds}s`;
+  return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
+}
+
 const MIN_PAGE_DUR = 0.1;
 
 function VolumeSlider({ label, value, onChange }) {
@@ -41,22 +86,62 @@ function VolumeSlider({ label, value, onChange }) {
   );
 }
 
+/** Commits on blur/Enter so the field can be cleared while typing. */
+function SecondsField({ label, value, min, max, onCommit }) {
+  const [draft, setDraft] = useState(null);
+  function commit() {
+    const seconds = Number(draft);
+    if (draft !== null && draft.trim() !== '' && Number.isFinite(seconds)) {
+      onCommit(Math.min(max, Math.max(min, seconds)));
+    }
+    setDraft(null);
+  }
+  return (
+    <label className="block text-xs text-gray-500">
+      {label}
+      <input
+        type="number"
+        min={min}
+        max={max}
+        step="0.1"
+        value={draft ?? Number(value.toFixed(2))}
+        onChange={(e) => setDraft(e.target.value)}
+        onBlur={commit}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter') commit();
+        }}
+        className="mt-1 form-input w-full"
+      />
+    </label>
+  );
+}
+
 function VideoEditor() {
   const [aspect, setAspect] = useState('16:9');
   const [pages, setPages] = useState([]);
   const [music, setMusic] = useState(null);
   const [selectedId, setSelectedId] = useState(null);
+  const [selectedOverlayId, setSelectedOverlayId] = useState(null);
+  const [imagesOnTop, setImagesOnTop] = useState(false);
+  const [elementColor, setElementColor] = useState(ELEMENT_COLORS[0]);
+  /** Increases each time the text box should take the focus. */
+  const [textFocus, setTextFocus] = useState(0);
+  const [canvasDrop, setCanvasDrop] = useState(false);
   const [playhead, setPlayhead] = useState(0);
   const [playing, setPlaying] = useState(false);
   const [exporting, setExporting] = useState(false);
+  const [adding, setAdding] = useState(false);
   const [status, setStatus] = useState('');
   const [error, setError] = useState('');
   const [exportUrl, setExportUrl] = useState('');
   const [exportMenuOpen, setExportMenuOpen] = useState(false);
-  const [previewZoom, setPreviewZoom] = useState(0.65);
+  const [previewZoom, setPreviewZoom] = useState(1);
+  const [timelineScale, setTimelineScale] = useState(DEFAULT_SCALE);
   const [openPanels, setOpenPanels] = useState({
     format: false,
     media: true,
+    text: true,
+    elements: true,
     music: false,
     page: true,
   });
@@ -75,6 +160,8 @@ function VideoEditor() {
   const playOriginRef = useRef({ wall: 0, head: 0 });
   const clipdeskImportRef = useRef('');
   const pageResizeRef = useRef(null);
+  const timelineRef = useRef(null);
+  const pageCountRef = useRef(0);
   const pagesRef = useRef(pages);
   pagesRef.current = pages;
 
@@ -82,11 +169,31 @@ function VideoEditor() {
   const selected = pages.find((p) => p.id === selectedId) || null;
   const aspectMeta = ASPECTS[aspect];
   const active = pageAtTime(pages, playhead);
-  const zoom = Math.min(1.5, Math.max(0.35, previewZoom));
+  const canvasRatio = aspectMeta.width / aspectMeta.height;
+  /** Page that receives images placed on top. */
+  const targetPage = selected || active?.page || null;
+  const selectedOverlay = selected?.overlays.find((o) => o.id === selectedOverlayId) || null;
+  const activeIsImage = active?.page?.kind === 'image';
+  const zoom = Math.min(3, Math.max(0.5, previewZoom));
 
   function bumpZoom(delta) {
-    setPreviewZoom((z) => Math.min(1.5, Math.max(0.35, Number((z + delta).toFixed(2)))));
+    setPreviewZoom((z) => Math.min(3, Math.max(0.5, Number((z + delta).toFixed(2)))));
   }
+
+  /** Scale at which the whole project fits the visible timeline. */
+  function fitScale() {
+    const width = timelineRef.current?.clientWidth || 0;
+    if (!width) return DEFAULT_SCALE;
+    return clampScale((width - TIMELINE_PAD) / Math.max(duration, 10));
+  }
+
+  // When pages are added and overflow the view, zoom out so everything is visible.
+  useEffect(() => {
+    const added = pages.length > pageCountRef.current;
+    pageCountRef.current = pages.length;
+    if (added) setTimelineScale((scale) => Math.min(scale, fitScale()));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pages.length]);
 
   function togglePanel(key) {
     setOpenPanels((prev) => ({ ...prev, [key]: !prev[key] }));
@@ -159,6 +266,10 @@ function VideoEditor() {
   useEffect(() => {
     const video = videoRef.current;
     if (!video || !active?.page) return;
+    if (activeIsImage) {
+      video.pause();
+      return;
+    }
     if (video.src !== active.page.url) {
       video.src = active.page.url;
     }
@@ -167,6 +278,8 @@ function VideoEditor() {
       video.currentTime = target;
     }
     video.volume = Math.min(1, Math.max(0, active.page.volume));
+    // Changing src (or coming from an image page) leaves the element paused.
+    if (playing && video.paused && !video.ended) video.play().catch(() => {});
   }, [active?.page?.id, active?.page?.url, active?.page?.volume, active?.localTime, playing]);
 
   useEffect(() => {
@@ -201,7 +314,7 @@ function VideoEditor() {
       return;
     }
     playOriginRef.current = { wall: performance.now(), head: playhead };
-    video?.play().catch(() => {});
+    if (!activeIsImage) video?.play().catch(() => {});
     if (music) audio?.play().catch(() => {});
 
     const tick = (now) => {
@@ -237,7 +350,7 @@ function VideoEditor() {
 
   async function refreshPagePoster(id) {
     const page = pagesRef.current.find((p) => p.id === id);
-    if (!page?.url) return;
+    if (!page?.url || page.kind === 'image') return;
     try {
       const posterUrl = await captureVideoFrame(page.url, page.trimIn || 0.15);
       setPages((prev) =>
@@ -255,7 +368,7 @@ function VideoEditor() {
   function onPageResizeMove(e) {
     const drag = pageResizeRef.current;
     if (!drag) return;
-    const dt = (e.clientX - drag.startX) / PX_PER_SEC;
+    const dt = (e.clientX - drag.startX) / drag.scale;
     if (drag.edge === 'end') {
       const trimOut = Math.max(
         drag.trimIn + MIN_PAGE_DUR,
@@ -288,6 +401,7 @@ function VideoEditor() {
       pageId: page.id,
       edge,
       startX: e.clientX,
+      scale: timelineScale,
       trimIn: page.trimIn,
       trimOut: page.trimOut,
       duration: page.duration,
@@ -296,22 +410,228 @@ function VideoEditor() {
     window.addEventListener('pointerup', onPageResizeUp);
   }
 
-  async function onAddVideos(fileList) {
+  /** Videos and images become pages (or images go on top of overlayPageId); an audio file becomes the music layer. */
+  async function onAddFiles(files, overlayPageId = imagesOnTop ? targetPage?.id : null) {
     setError('');
-    const files = Array.from(fileList || []).filter((f) => f.type.startsWith('video/'));
-    if (!files.length) {
-      setError('Pick one or more video files');
+    setStatus('');
+    setAdding(true);
+    const created = [];
+    const overlays = [];
+    const failed = [];
+    const audio = [];
+    try {
+      for (const file of files) {
+        const kind = mediaKind(file);
+        if (kind === 'audio') {
+          audio.push(file);
+          continue;
+        }
+        try {
+          if (kind === 'image' && overlayPageId) overlays.push(await makeOverlayFromFile(file, canvasRatio));
+          else if (kind === 'image') created.push(await makeImagePageFromFile(file));
+          else if (kind === 'video') created.push(await makePageFromFile(file));
+          else failed.push(`${file.name} (unsupported format)`);
+        } catch (err) {
+          failed.push(`${file.name} (${err.message || 'could not read'})`);
+        }
+      }
+      if (created.length) {
+        setPages((prev) => [...prev, ...created]);
+        setSelectedId(created[0].id);
+        openPanel('page');
+        setStatus(`Added ${created.length} page${created.length === 1 ? '' : 's'}`);
+      }
+      if (overlays.length) placeOverlays(overlayPageId, overlays);
+      if (audio.length) await onAddMusic(audio);
+      failed.push(...audio.slice(1).map((file) => `${file.name} (only one music track)`));
+      if (failed.length) setError(`Not added: ${failed.join(', ')}`);
+    } finally {
+      setAdding(false);
+    }
+  }
+
+  /** Add images to a page and show it. `removeId` drops the page they came from. */
+  function placeOverlays(pageId, overlays, removeId = null) {
+    const removed = pagesRef.current.find((page) => page.id === removeId);
+    if (removed) revokePageUrls(removed);
+    const next = pagesRef.current
+      .filter((page) => page.id !== removeId)
+      .map((page) => (page.id === pageId ? { ...page, overlays: [...page.overlays, ...overlays] } : page));
+    setPages(next);
+    setSelectedId(pageId);
+    setSelectedOverlayId(overlays[overlays.length - 1].id);
+    openPanel('page');
+    if (active?.page?.id !== pageId || removeId) {
+      setPlaying(false);
+      setPlayhead(pageStart(next, pageId) + 0.01);
+    }
+    setStatus(overlays.length === 1 ? `Added ${overlays[0].name} on top of the page` : `Added ${overlays.length} images on top of the page`);
+  }
+
+  /** `at` is the drop point as fractions of the canvas; without it the element is centred. */
+  function addElement(element, pageId = targetPage?.id, at = null) {
+    if (!pageId) {
+      setError('Add a video or image page first, then place elements on it');
       return;
     }
+    setError('');
+    const overlay = makeOverlayFromElement(element, elementColor, canvasRatio);
+    if (at) {
+      overlay.x += at.x - 0.5;
+      overlay.y += at.y - 0.5;
+    }
+    placeOverlays(pageId, [clampOverlay(overlay, canvasRatio)]);
+  }
+
+  function addText(preset) {
+    if (!targetPage) return;
+    setError('');
+    const overlay = makeOverlayFromText(preset, canvasRatio);
+    placeOverlays(targetPage.id, [overlay]);
+    refreshTextFont(targetPage.id, overlay.id, overlay.text);
+    editText();
+  }
+
+  function editText() {
+    openPanel('text');
+    setTextFocus((n) => n + 1);
+  }
+
+  function changeText(pageId, overlay, patch) {
+    patchText(pageId, overlay.id, patch);
+    refreshTextFont(pageId, overlay.id, { ...overlay.text, ...patch });
+  }
+
+  function patchText(pageId, overlayId, patch) {
+    setPages((prev) =>
+      prev.map((page) =>
+        page.id === pageId
+          ? {
+              ...page,
+              overlays: page.overlays.map((o) => (o.id === overlayId ? updateTextOverlay(o, patch, canvasRatio) : o)),
+            }
+          : page,
+      ),
+    );
+  }
+
+  /** Fonts are fetched on first use; measure and draw again once the real one is there. */
+  async function refreshTextFont(pageId, overlayId, text) {
+    if (await loadTextFont(text)) patchText(pageId, overlayId, {});
+  }
+
+  function recolorOverlay(pageId, overlay, color) {
+    setElementColor(color);
+    updateOverlay(pageId, overlay.id, { color, url: elementUrl(overlay.element, color) });
+  }
+
+  /** Later overlays are drawn on top. */
+  function reorderOverlay(pageId, overlayId, dir) {
+    setPages((prev) =>
+      prev.map((page) => {
+        const index = page.overlays.findIndex((o) => o.id === overlayId);
+        const next = index + dir;
+        if (page.id !== pageId || index < 0 || next < 0 || next >= page.overlays.length) return page;
+        const overlays = [...page.overlays];
+        [overlays[index], overlays[next]] = [overlays[next], overlays[index]];
+        return { ...page, overlays };
+      }),
+    );
+  }
+
+  function updateOverlay(pageId, overlayId, patch) {
+    setPages((prev) =>
+      prev.map((page) =>
+        page.id === pageId
+          ? { ...page, overlays: page.overlays.map((o) => (o.id === overlayId ? { ...o, ...patch } : o)) }
+          : page,
+      ),
+    );
+  }
+
+  function removeOverlay(pageId, overlayId) {
+    const target = pagesRef.current
+      .find((page) => page.id === pageId)
+      ?.overlays.find((o) => o.id === overlayId);
+    if (!target) return;
+    URL.revokeObjectURL(target.url);
+    setPages((prev) =>
+      prev.map((page) =>
+        page.id === pageId ? { ...page, overlays: page.overlays.filter((o) => o.id !== overlayId) } : page,
+      ),
+    );
+    setSelectedOverlayId(null);
+  }
+
+  /** Resize around the centre so the slider does not shift the image. */
+  function resizeOverlay(pageId, overlay, w) {
+    const next = { ...overlay, ...scaleAroundCenter(overlay, w, canvasRatio) };
+    updateOverlay(pageId, overlay.id, clampOverlay(next, canvasRatio));
+  }
+
+  /** Change when an image appears / disappears and show that moment in the preview. */
+  function setOverlayTime(page, overlay, edge, seconds) {
+    const pageDur = pageDuration(page);
+    const { start, end } = overlayRange(overlay, pageDur);
+    const pageOffset = pageStart(pages, page.id);
+    if (edge === 'start') {
+      const next = Math.max(0, Math.min(seconds, end - OVERLAY_MIN_DURATION));
+      updateOverlay(page.id, overlay.id, { start: next });
+      seekTo(pageOffset + next + 0.01);
+    } else {
+      const next = Math.min(pageDur, Math.max(seconds, start + OVERLAY_MIN_DURATION));
+      // Reaching the end of the page means "until it ends", also if it gets longer later.
+      updateOverlay(page.id, overlay.id, { start, end: next >= pageDur - 0.005 ? null : next });
+      seekTo(pageOffset + next - 0.02);
+    }
+  }
+
+  /** Drop on the preview: images land on the visible page; other files are added as usual. */
+  async function onCanvasDrop(e) {
+    e.preventDefault();
+    setCanvasDrop(false);
+    if (adding) return;
+    const pageId = active?.page?.id || null;
+    const files = Array.from(e.dataTransfer.files || []);
+    const element = getElement(e.dataTransfer.getData(ELEMENT_DRAG_TYPE));
+    const rect = e.currentTarget.getBoundingClientRect();
+    const sessionItem = getHistoryItem(e.dataTransfer.getData(SESSION_IMAGE_TYPE));
+    const dragged = pages.find((page) => page.id === e.dataTransfer.getData(PAGE_DRAG_TYPE));
+    if (files.length) {
+      await onAddFiles(files, pageId);
+    } else if (element) {
+      addElement(element, pageId, {
+        x: (e.clientX - rect.left) / rect.width,
+        y: (e.clientY - rect.top) / rect.height,
+      });
+    } else if (sessionItem) {
+      await addSessionImage(sessionItem, pageId);
+    } else if (dragged?.kind === 'image' && pageId && dragged.id !== pageId) {
+      // An image page dropped on another page becomes an image on top of it,
+      // together with whatever was already on top of it.
+      setAdding(true);
+      try {
+        const overlay = await makeOverlayFromFile(dragged.file, canvasRatio);
+        placeOverlays(pageId, [overlay, ...dragged.overlays], dragged.id);
+      } catch (err) {
+        setError(err.message || 'Could not add image');
+      } finally {
+        setAdding(false);
+      }
+    }
+  }
+
+  function revokePageUrls(page) {
+    URL.revokeObjectURL(page.url);
+    if (page.posterUrl) URL.revokeObjectURL(page.posterUrl);
+  }
+
+  async function addSessionImage(item, overlayPageId) {
     try {
-      const created = [];
-      for (const file of files) created.push(await makePageFromFile(file));
-      setPages((prev) => [...prev, ...created]);
-      setSelectedId(created[0]?.id || null);
-      openPanel('page');
-      setStatus(`Added ${created.length} page${created.length === 1 ? '' : 's'}`);
+      const blob = await dataUrlToBlob(item.dataUrl);
+      await onAddFiles([new File([blob], item.label || 'Session image', { type: blob.type })], overlayPageId);
     } catch (err) {
-      setError(err.message || 'Could not read video');
+      setError(err.message || 'Could not add image');
     }
   }
 
@@ -410,8 +730,8 @@ function VideoEditor() {
     const index = pages.findIndex((p) => p.id === id);
     if (index < 0) return;
     const target = pages[index];
-    if (target?.url) URL.revokeObjectURL(target.url);
-    if (target?.posterUrl) URL.revokeObjectURL(target.posterUrl);
+    revokePageUrls(target);
+    target.overlays.forEach((o) => URL.revokeObjectURL(o.url));
     const next = pages.filter((p) => p.id !== id);
     const neighbor = next[Math.min(index, next.length - 1)] || null;
     setPages(next);
@@ -421,16 +741,19 @@ function VideoEditor() {
     setStatus('Page deleted');
   }
 
-  function movePage(id, dir) {
+  function movePageTo(id, next) {
     setPages((prev) => {
       const index = prev.findIndex((p) => p.id === id);
-      const next = index + dir;
-      if (index < 0 || next < 0 || next >= prev.length) return prev;
+      if (index < 0 || next < 0 || next >= prev.length || next === index) return prev;
       const copy = [...prev];
       const [item] = copy.splice(index, 1);
       copy.splice(next, 0, item);
       return copy;
     });
+  }
+
+  function movePage(id, dir) {
+    movePageTo(id, pages.findIndex((p) => p.id === id) + dir);
   }
 
   function seekTo(time) {
@@ -450,7 +773,7 @@ function VideoEditor() {
 
   async function exportProject(qualityId = 'high') {
     if (!pages.length) {
-      setError('Add at least one video page');
+      setError('Add at least one video or image');
       return;
     }
     const qualityMeta = EXPORT_QUALITIES.find((q) => q.id === qualityId) || EXPORT_QUALITIES[0];
@@ -466,9 +789,18 @@ function VideoEditor() {
         quality: qualityId,
         pages: pages.map((page, index) => ({
           field: `page_${index}`,
+          kind: page.kind,
           trimIn: page.trimIn,
           trimOut: page.trimOut,
           volume: page.volume,
+          overlays: page.overlays.map((overlay, n) => ({
+            field: `overlay_${index}_${n}`,
+            x: overlay.x,
+            y: overlay.y,
+            w: overlay.w,
+            rotation: overlay.rotation,
+            ...overlayRange(overlay, pageDuration(page)),
+          })),
         })),
         music: music
           ? {
@@ -486,7 +818,16 @@ function VideoEditor() {
           : null,
       };
       form.append('project', JSON.stringify(project));
-      pages.forEach((page, index) => form.append(`page_${index}`, page.file, page.name));
+      for (const [index, page] of pages.entries()) {
+        form.append(`page_${index}`, page.file, page.name);
+        for (const [n, overlay] of page.overlays.entries()) {
+          const pixelWidth = overlay.w * aspectMeta.width;
+          let { file } = overlay;
+          if (overlay.text) file = await rasterizeText(overlay.text, pixelWidth);
+          else if (overlay.element) file = await rasterizeElement(overlay.element, overlay.color, pixelWidth);
+          form.append(`overlay_${index}_${n}`, file, file.name);
+        }
+      }
       if (music) form.append('music', music.file, music.name);
 
       const res = await fetch('/api/video/export', { method: 'POST', body: form });
@@ -503,46 +844,71 @@ function VideoEditor() {
     }
   }
 
-  const timelineWidth = Math.max(640, Math.ceil(Math.max(duration, 10) * PX_PER_SEC) + 40);
+  const timelineSeconds = Math.max(duration, 10);
+  const timelineWidth = Math.floor(timelineSeconds * timelineScale) + TIMELINE_PAD;
+  const tickStep = TICK_STEPS.find((step) => step * timelineScale >= 44) || TICK_STEPS[TICK_STEPS.length - 1];
 
   const timelineBlock = (
-    <div className="overflow-x-auto">
-      <div style={{ width: timelineWidth }} className="relative select-none">
+    <div ref={timelineRef} className="overflow-x-auto">
+      <div style={{ width: timelineWidth }} className="relative select-none min-w-full">
         <div
-          className="h-8 border-b border-gray-200 dark:border-gray-700 relative mb-2 cursor-pointer"
+          data-testid="ruler"
+          className="h-6 border-b border-gray-200 dark:border-gray-700 relative mb-1.5 cursor-pointer"
           onClick={(e) => {
             const rect = e.currentTarget.getBoundingClientRect();
-            seekTo((e.clientX - rect.left) / PX_PER_SEC);
+            seekTo((e.clientX - rect.left) / timelineScale);
           }}
         >
-          {Array.from({ length: Math.ceil(Math.max(duration, 10) / 5) + 1 }).map((_, i) => (
+          {Array.from({ length: Math.floor(timelineSeconds / tickStep) + 1 }).map((_, i) => (
             <div
               key={i}
               className="absolute top-0 bottom-0 border-l border-gray-200 dark:border-gray-700 text-[10px] text-gray-400 pl-1"
-              style={{ left: i * 5 * PX_PER_SEC }}
+              style={{ left: i * tickStep * timelineScale }}
             >
-              {i * 5}s
+              {formatTick(i * tickStep)}
             </div>
           ))}
         </div>
 
-        <div className="relative h-20 mb-3 rounded-lg bg-gray-50 dark:bg-gray-900/40 border border-gray-200/80 dark:border-gray-700/80">
+        <div data-testid="page-track" className="relative h-14 mb-1.5 rounded-lg bg-gray-50 dark:bg-gray-900/40 border border-gray-200/80 dark:border-gray-700/80">
           {pages.reduce(
             (acc, page, index) => {
               const left = acc.offset;
-              const width = pageDuration(page) * PX_PER_SEC;
+              const width = pageDuration(page) * timelineScale;
               const poster = page.posterUrl;
+              const roomy = width >= 56;
+              const resizable = width >= 20;
               acc.nodes.push(
                 <div
                   key={page.id}
-                  className={`absolute top-2 bottom-2 rounded-md overflow-hidden border group ${
+                  draggable
+                  onDragStart={(e) => {
+                    // The trim handles live inside this element.
+                    if (pageResizeRef.current) {
+                      e.preventDefault();
+                      return;
+                    }
+                    e.dataTransfer.effectAllowed = 'move';
+                    e.dataTransfer.setData(PAGE_DRAG_TYPE, page.id);
+                  }}
+                  onDragOver={(e) => {
+                    if (e.dataTransfer.types.includes(PAGE_DRAG_TYPE)) e.preventDefault();
+                  }}
+                  onDrop={(e) => {
+                    const id = e.dataTransfer.getData(PAGE_DRAG_TYPE);
+                    if (!id) return;
+                    e.preventDefault();
+                    movePageTo(id, index);
+                  }}
+                  className={`absolute top-1 bottom-1 rounded-md overflow-hidden border group ${
                     selectedId === page.id
                       ? 'border-violet-500 ring-2 ring-violet-500/30'
                       : 'border-gray-300 dark:border-gray-600'
                   }`}
                   style={{
                     left,
-                    width: Math.max(28, width),
+                    // Exact width: a minimum would overlap the next page when zoomed out.
+                    width: Math.max(2, width),
                     backgroundColor: '#1f2937',
                     backgroundImage: poster
                       ? `linear-gradient(180deg, rgba(15,23,42,0.15), rgba(15,23,42,0.72)), url(${poster})`
@@ -556,46 +922,57 @@ function VideoEditor() {
                     onClick={() => {
                       setSelectedId(page.id);
                       openPanel('page');
-                      seekTo(left + 0.01);
+                      seekTo(left / timelineScale + 0.01);
                     }}
                     onDoubleClick={(e) => {
                       e.preventDefault();
                       e.stopPropagation();
                       removePage(page.id);
                     }}
-                    className="absolute inset-0 text-left px-2 py-1 pr-7 pl-2"
-                    title={`${page.name} — drag edges to trim · double-click to delete`}
+                    className={`absolute inset-0 text-left ${roomy ? 'px-2 py-1 pr-7 pl-2' : ''}`}
+                    aria-label={`Select page ${index + 1}`}
+                    title={`${page.name} — ${page.kind === 'image' ? 'drag right edge to set duration' : 'drag edges to trim'} · drag to reorder · double-click to delete`}
                   >
-                    <span className="block text-[10px] text-white drop-shadow truncate">Página {index + 1}</span>
-                    <span className="block text-[10px] text-white/80 drop-shadow">{formatTime(pageDuration(page))}</span>
+                    {roomy && (
+                      <>
+                        <span className="block text-[10px] text-white drop-shadow truncate">Página {index + 1}{page.kind === 'image' ? ' · Image' : ''}{page.overlays.length ? ` · +${page.overlays.length}` : ''}</span>
+                        <span className="block text-[10px] text-white/80 drop-shadow">{formatTime(pageDuration(page))}</span>
+                      </>
+                    )}
                   </button>
-                  <button
-                    type="button"
-                    className="absolute top-0.5 left-0 z-20 h-full w-2 cursor-ew-resize bg-white/0 hover:bg-violet-400/70"
-                    title="Trim start (make shorter/longer)"
-                    aria-label={`Resize start of page ${index + 1}`}
-                    onPointerDown={(e) => startPageResize(e, page, 'start')}
-                  />
-                  <button
-                    type="button"
-                    className="absolute top-0.5 right-0 z-20 h-full w-2 cursor-ew-resize bg-white/0 hover:bg-violet-400/70"
-                    title="Trim end (make shorter/longer)"
-                    aria-label={`Resize end of page ${index + 1}`}
-                    onPointerDown={(e) => startPageResize(e, page, 'end')}
-                  />
-                  <button
-                    type="button"
-                    className="absolute top-1 right-2.5 z-10 w-5 h-5 rounded bg-black/55 text-white/90 text-xs leading-none hover:bg-red-600"
-                    title="Delete page"
-                    aria-label={`Delete page ${index + 1}`}
-                    onClick={(e) => {
-                      e.preventDefault();
-                      e.stopPropagation();
-                      removePage(page.id);
-                    }}
-                  >
-                    ×
-                  </button>
+                  {resizable && page.kind !== 'image' && (
+                    <button
+                      type="button"
+                      className="absolute top-0.5 left-0 z-20 h-full w-2 cursor-ew-resize bg-white/0 hover:bg-violet-400/70"
+                      title="Trim start (make shorter/longer)"
+                      aria-label={`Resize start of page ${index + 1}`}
+                      onPointerDown={(e) => startPageResize(e, page, 'start')}
+                    />
+                  )}
+                  {resizable && (
+                    <button
+                      type="button"
+                      className="absolute top-0.5 right-0 z-20 h-full w-2 cursor-ew-resize bg-white/0 hover:bg-violet-400/70"
+                      title="Trim end (make shorter/longer)"
+                      aria-label={`Resize end of page ${index + 1}`}
+                      onPointerDown={(e) => startPageResize(e, page, 'end')}
+                    />
+                  )}
+                  {roomy && (
+                    <button
+                      type="button"
+                      className="absolute top-1 right-2.5 z-10 w-5 h-5 rounded bg-black/55 text-white/90 text-xs leading-none hover:bg-red-600"
+                      title="Delete page"
+                      aria-label={`Delete page ${index + 1}`}
+                      onClick={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        removePage(page.id);
+                      }}
+                    >
+                      ×
+                    </button>
+                  )}
                 </div>,
               );
               acc.offset += width;
@@ -605,13 +982,13 @@ function VideoEditor() {
           ).nodes}
         </div>
 
-        <div className="relative h-[72px] rounded-lg bg-violet-500/10 border border-violet-400/40">
+        <div className="relative h-12 rounded-lg bg-violet-500/10 border border-violet-400/40">
           {music ? (
             <div
-              className="absolute top-1.5 bottom-1.5 rounded-md overflow-hidden border border-violet-300/50 bg-violet-600/40"
+              className="absolute top-0.5 bottom-0.5 rounded-md overflow-hidden border border-violet-300/50 bg-violet-600/40"
               style={{
-                left: Math.max(0, (music.offset || 0) * PX_PER_SEC),
-                width: Math.max(48, musicClipDuration(music) * PX_PER_SEC),
+                left: Math.max(0, (music.offset || 0) * timelineScale),
+                width: Math.max(48, musicClipDuration(music) * timelineScale),
               }}
             >
               <div className="absolute top-0 left-0 right-0 z-10 px-1.5 py-0.5 text-[9px] text-white/90 truncate pointer-events-none">
@@ -624,8 +1001,8 @@ function VideoEditor() {
                   keyframes={music.volumeKeyframes}
                   fallbackVolume={1}
                   playheadLocal={musicLocalPlayhead}
-                  widthPx={Math.max(48, musicClipDuration(music) * PX_PER_SEC)}
-                  heightPx={52}
+                  widthPx={Math.max(48, musicClipDuration(music) * timelineScale)}
+                  heightPx={30}
                   onChange={(volumeKeyframes) => patchMusic({ volumeKeyframes })}
                 />
               </div>
@@ -639,9 +1016,9 @@ function VideoEditor() {
 
         <div
           className="absolute top-0 bottom-0 w-px bg-gray-900 dark:bg-white pointer-events-none z-10"
-          style={{ left: playhead * PX_PER_SEC }}
+          style={{ left: playhead * timelineScale }}
         >
-          <div className="absolute -top-1 left-1/2 -translate-x-1/2 px-1.5 py-0.5 rounded bg-gray-900 dark:bg-white text-[10px] text-white dark:text-gray-900 whitespace-nowrap">
+          <div className="absolute top-0 left-1/2 -translate-x-1/2 px-1.5 py-0.5 rounded bg-gray-900 dark:bg-white text-[10px] text-white dark:text-gray-900 whitespace-nowrap">
             {active ? `Página ${active.index + 1}` : formatTime(playhead)}
           </div>
         </div>
@@ -652,6 +1029,7 @@ function VideoEditor() {
   return (
     <AppShell
       title="Video editor"
+      fitViewport
       actions={
         <div className="relative">
           <button
@@ -683,13 +1061,9 @@ function VideoEditor() {
         </div>
       }
     >
-      <p className="text-sm text-gray-600 dark:text-gray-300 mb-4 max-w-3xl">
-        Build a timeline of pages, trim clips, place music, set volumes, preview and export MP4.
-      </p>
-
-      <div className="grid grid-cols-1 xl:grid-cols-[minmax(260px,320px)_minmax(0,1fr)] gap-4 items-start">
+      <div className="grid grid-cols-1 gap-3 lg:grid-cols-[280px_minmax(0,1fr)] lg:grid-rows-[minmax(0,1fr)] lg:flex-1 lg:min-h-0">
         {/* Left: accordion controls */}
-        <div className="space-y-2 xl:sticky xl:top-4">
+        <div className="space-y-2 lg:min-h-0 lg:overflow-y-auto">
           <CollapsiblePanel
             title="Format"
             open={openPanels.format}
@@ -720,75 +1094,49 @@ function VideoEditor() {
             onToggle={() => togglePanel('media')}
             badge={pages.length ? `${pages.length}p` : null}
           >
-            <div className="space-y-2 pt-2">
-              <label className="btn border border-gray-200 dark:border-gray-700 w-full justify-center cursor-pointer text-xs">
-                + Add video pages
-                <input
-                  type="file"
-                  accept="video/*"
-                  multiple
-                  className="hidden"
-                  onChange={(e) => {
-                    onAddVideos(e.target.files);
-                    e.target.value = '';
-                  }}
-                />
-              </label>
-              <label className="btn border border-gray-200 dark:border-gray-700 w-full justify-center cursor-pointer text-xs">
-                {music ? 'Replace music' : '+ Add background music'}
-                <input
-                  type="file"
-                  accept="audio/*,video/*"
-                  className="hidden"
-                  onChange={(e) => {
-                    onAddMusic(e.target.files);
-                    e.target.value = '';
-                  }}
-                />
-              </label>
+            <MediaPanel
+              adding={adding}
+              hasMusic={Boolean(music)}
+              clipdesk={clipdesk}
+              onAddFiles={onAddFiles}
+              onAddMusic={onAddMusic}
+              onImportClipdesk={(name) => importClipdeskFile(name)}
+              onRefreshClipdesk={refreshClipdesk}
+              onPickSessionImage={(item) => addSessionImage(item)}
+              targetPage={targetPage ? pages.indexOf(targetPage) + 1 : null}
+              imagesOnTop={imagesOnTop}
+              onImagesOnTop={setImagesOnTop}
+            />
+          </CollapsiblePanel>
 
-              <div className="pt-2 border-t border-gray-100 dark:border-gray-700/60 space-y-2">
-                <div className="flex items-center justify-between gap-2">
-                  <p className="text-xs font-semibold text-gray-600 dark:text-gray-300">From Clipdesk</p>
-                  <button
-                    type="button"
-                    className="text-[11px] text-violet-500"
-                    disabled={clipdesk.loading || clipdesk.importing}
-                    onClick={refreshClipdesk}
-                  >
-                    {clipdesk.loading ? '…' : 'Refresh'}
-                  </button>
-                </div>
-                {!clipdesk.available && (
-                  <p className="text-[11px] text-gray-400">
-                    {clipdesk.reason || 'Start Clipdesk on :8765 to import downloads.'}
-                  </p>
-                )}
-                {clipdesk.available && clipdesk.outputHint && (
-                  <p className="text-[10px] text-gray-400 truncate" title={clipdesk.outputHint}>
-                    {clipdesk.outputHint}
-                  </p>
-                )}
-                {clipdesk.available && !clipdesk.files.length && (
-                  <p className="text-[11px] text-gray-400">No videos in Clipdesk folder yet.</p>
-                )}
-                {clipdesk.files.slice(0, 8).map((file) => (
-                  <button
-                    key={file.name}
-                    type="button"
-                    disabled={clipdesk.importing}
-                    onClick={() => importClipdeskFile(file.name)}
-                    className="w-full text-left rounded-lg border border-gray-200 dark:border-gray-700 px-2 py-1.5 hover:border-violet-400 disabled:opacity-50"
-                  >
-                    <span className="block text-[11px] text-gray-800 dark:text-gray-100 truncate">{file.name}</span>
-                    <span className="block text-[10px] text-gray-400">{file.size_label}</span>
-                  </button>
-                ))}
-                {clipdesk.importing && (
-                  <p className="text-[11px] text-violet-500">Importing clip…</p>
-                )}
-              </div>
-            </div>
+          <CollapsiblePanel title="Text" open={openPanels.text} onToggle={() => togglePanel('text')}>
+            <TextPanel
+              targetPage={targetPage ? pages.indexOf(targetPage) + 1 : null}
+              overlay={selectedOverlay?.text ? selectedOverlay : null}
+              fontSize={selectedOverlay?.text ? textFontSize(selectedOverlay) * aspectMeta.width : 0}
+              focusRequest={textFocus}
+              onAdd={addText}
+              onChange={(patch) => changeText(selected.id, selectedOverlay, patch)}
+              onFontSize={(pixels) =>
+                resizeOverlay(
+                  selected.id,
+                  selectedOverlay,
+                  textOverlayWidth(selectedOverlay, pixels / aspectMeta.width),
+                )
+              }
+            />
+          </CollapsiblePanel>
+
+          <CollapsiblePanel
+            title="Elements"
+            open={openPanels.elements}
+            onToggle={() => togglePanel('elements')}
+          >
+            <ElementsPanel
+              targetPage={targetPage ? pages.indexOf(targetPage) + 1 : null}
+              color={elementColor}
+              onAdd={(element) => addElement(element)}
+            />
           </CollapsiblePanel>
 
           {music && (
@@ -892,53 +1240,215 @@ function VideoEditor() {
 
           {selected && (
             <CollapsiblePanel
-              title="Page cut"
+              title={selected.kind === 'image' ? 'Image page' : 'Page cut'}
               open={openPanels.page}
               onToggle={() => togglePanel('page')}
               badge={selected.name.slice(0, 18)}
             >
               <div className="space-y-2 pt-2">
-                <label className="block text-xs text-gray-500">
-                  Start (s)
-                  <input
-                    type="number"
-                    min="0"
-                    max={selected.duration}
-                    step="0.1"
-                    value={Number(selected.trimIn.toFixed(2))}
-                    onChange={(e) => updatePage(selected.id, { trimIn: Number(e.target.value) })}
-                    onBlur={() => refreshPagePoster(selected.id)}
-                    className="mt-1 form-input w-full"
-                  />
-                </label>
-                <label className="block text-xs text-gray-500">
-                  End (s)
-                  <input
-                    type="number"
-                    min="0"
-                    max={selected.duration}
-                    step="0.1"
-                    value={Number(selected.trimOut.toFixed(2))}
-                    onChange={(e) => updatePage(selected.id, { trimOut: Number(e.target.value) })}
-                    className="mt-1 form-input w-full"
-                  />
-                </label>
-                <p className="text-xs text-gray-400">
-                  Keep {formatTime(pageDuration(selected))} of {formatTime(selected.duration)}
-                  {' '}· drag page edges on the timeline to trim
-                </p>
-                <button
-                  type="button"
-                  className="text-xs text-violet-600 dark:text-violet-300"
-                  onClick={() => refreshPagePoster(selected.id)}
-                >
-                  Refresh thumbnail from start
-                </button>
-                <VolumeSlider
-                  label="Video volume"
-                  value={selected.volume}
-                  onChange={(volume) => updatePage(selected.id, { volume })}
-                />
+                <div className="space-y-2 pb-2 border-b border-gray-100 dark:border-gray-700/60">
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="text-xs font-semibold text-gray-600 dark:text-gray-300">On top of this page</p>
+                    <label className="relative text-xs text-violet-600 dark:text-violet-300 cursor-pointer">
+                      + Add image
+                      <input
+                        type="file"
+                        accept={IMAGE_ACCEPT}
+                        multiple
+                        disabled={adding}
+                        className="sr-only"
+                        data-media="overlay"
+                        onChange={(e) => {
+                          const files = Array.from(e.target.files || []);
+                          e.target.value = '';
+                          if (files.length) onAddFiles(files, selected.id);
+                        }}
+                      />
+                    </label>
+                  </div>
+                  {selected.overlays.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5">
+                      {selected.overlays.map((overlay) => (
+                        <button
+                          key={overlay.id}
+                          type="button"
+                          title={overlay.name}
+                          aria-label={`Select ${overlay.text ? 'text' : 'image'} ${overlay.name}`}
+                          aria-pressed={overlay.id === selectedOverlayId}
+                          onClick={() => {
+                            setSelectedOverlayId(overlay.id);
+                            if (overlay.text) openPanel('text');
+                            const pageDur = pageDuration(selected);
+                            const shown =
+                              active?.page?.id === selected.id && overlayVisibleAt(overlay, active.localTime, pageDur);
+                            if (!shown) {
+                              seekTo(pageStart(pages, selected.id) + overlayRange(overlay, pageDur).start + 0.01);
+                            }
+                          }}
+                          className={`w-10 h-10 rounded-md bg-gray-950 overflow-hidden border-2 ${
+                            overlay.id === selectedOverlayId ? 'border-violet-500' : 'border-transparent'
+                          }`}
+                        >
+                          {overlay.text ? (
+                            <TextCanvas text={overlay.text} pixelWidth={80} className="w-full h-full object-contain" />
+                          ) : (
+                            <img src={overlay.url} alt="" className="w-full h-full object-contain" />
+                          )}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                  {selectedOverlay && (
+                    <div className="space-y-2">
+                      <div className="grid grid-cols-2 gap-2">
+                        {['start', 'end'].map((edge) => (
+                          <div key={`${selectedOverlay.id}-${edge}`}>
+                            <SecondsField
+                              label={edge === 'start' ? 'Appears (s)' : 'Disappears (s)'}
+                              min={0}
+                              max={pageDuration(selected)}
+                              value={overlayRange(selectedOverlay, pageDuration(selected))[edge]}
+                              onCommit={(seconds) => setOverlayTime(selected, selectedOverlay, edge, seconds)}
+                            />
+                            <button
+                              type="button"
+                              disabled={active?.page?.id !== selected.id}
+                              className="mt-0.5 text-[11px] text-violet-600 dark:text-violet-300 disabled:opacity-40"
+                              onClick={() => setOverlayTime(selected, selectedOverlay, edge, active.localTime)}
+                            >
+                              Use playhead
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                      {selectedOverlay.element?.recolor && (
+                        <ColorPicker
+                          label="Color"
+                          value={selectedOverlay.color}
+                          onChange={(color) => recolorOverlay(selected.id, selectedOverlay, color)}
+                        />
+                      )}
+                      <label className="block text-xs text-gray-500">
+                        Size {Math.round(selectedOverlay.w * 100)}%
+                        <input
+                          type="range"
+                          min={OVERLAY_MIN_WIDTH}
+                          max={OVERLAY_MAX_WIDTH}
+                          step="0.01"
+                          value={selectedOverlay.w}
+                          onChange={(e) => resizeOverlay(selected.id, selectedOverlay, Number(e.target.value))}
+                          className="w-full accent-violet-500"
+                        />
+                      </label>
+                      <label className="block text-xs text-gray-500">
+                        Rotation {Math.round(selectedOverlay.rotation)}°
+                        <input
+                          type="range"
+                          min="-180"
+                          max="180"
+                          step="1"
+                          value={selectedOverlay.rotation}
+                          onChange={(e) =>
+                            updateOverlay(selected.id, selectedOverlay.id, { rotation: Number(e.target.value) })
+                          }
+                          className="w-full accent-violet-500"
+                        />
+                      </label>
+                      <div className="flex justify-between">
+                        <button
+                          type="button"
+                          className="text-xs text-violet-600 dark:text-violet-300"
+                          onClick={() => updateOverlay(selected.id, selectedOverlay.id, { rotation: 0 })}
+                        >
+                          Straighten
+                        </button>
+                        {[
+                          ['Backward', -1],
+                          ['Forward', 1],
+                        ].map(([label, dir]) => {
+                          const next = selected.overlays.indexOf(selectedOverlay) + dir;
+                          return (
+                            <button
+                              key={label}
+                              type="button"
+                              disabled={next < 0 || next >= selected.overlays.length}
+                              className="text-xs text-violet-600 dark:text-violet-300 disabled:opacity-40"
+                              onClick={() => reorderOverlay(selected.id, selectedOverlay.id, dir)}
+                            >
+                              {label}
+                            </button>
+                          );
+                        })}
+                        <button
+                          type="button"
+                          className="text-xs text-red-500"
+                          onClick={() => removeOverlay(selected.id, selectedOverlay.id)}
+                        >
+                          Remove
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+                {selected.kind === 'image' ? (
+                  <>
+                    <SecondsField
+                      key={selected.id}
+                      label="Duration (s)"
+                      min={MIN_PAGE_DUR}
+                      max={IMAGE_MAX_DURATION}
+                      value={pageDuration(selected)}
+                      onCommit={(seconds) => updatePage(selected.id, { trimOut: seconds })}
+                    />
+                    <p className="text-xs text-gray-400">
+                      Or drag the right edge of the page on the timeline
+                    </p>
+                  </>
+                ) : (
+                  <>
+                    <label className="block text-xs text-gray-500">
+                      Start (s)
+                      <input
+                        type="number"
+                        min="0"
+                        max={selected.duration}
+                        step="0.1"
+                        value={Number(selected.trimIn.toFixed(2))}
+                        onChange={(e) => updatePage(selected.id, { trimIn: Number(e.target.value) })}
+                        onBlur={() => refreshPagePoster(selected.id)}
+                        className="mt-1 form-input w-full"
+                      />
+                    </label>
+                    <label className="block text-xs text-gray-500">
+                      End (s)
+                      <input
+                        type="number"
+                        min="0"
+                        max={selected.duration}
+                        step="0.1"
+                        value={Number(selected.trimOut.toFixed(2))}
+                        onChange={(e) => updatePage(selected.id, { trimOut: Number(e.target.value) })}
+                        className="mt-1 form-input w-full"
+                      />
+                    </label>
+                    <p className="text-xs text-gray-400">
+                      Keep {formatTime(pageDuration(selected))} of {formatTime(selected.duration)}
+                      {' '}· drag page edges on the timeline to trim
+                    </p>
+                    <button
+                      type="button"
+                      className="text-xs text-violet-600 dark:text-violet-300"
+                      onClick={() => refreshPagePoster(selected.id)}
+                    >
+                      Refresh thumbnail from start
+                    </button>
+                    <VolumeSlider
+                      label="Video volume"
+                      value={selected.volume}
+                      onChange={(volume) => updatePage(selected.id, { volume })}
+                    />
+                  </>
+                )}
                 <div className="flex gap-2">
                   <button
                     type="button"
@@ -967,12 +1477,12 @@ function VideoEditor() {
           )}
         </div>
 
-        {/* Right: preview + play + layers together */}
-        <div className="space-y-3 min-w-0">
-          <div className="bg-white dark:bg-gray-800 rounded-xl border border-gray-200/60 dark:border-gray-700/60 p-3">
-            <div className="flex items-center justify-between gap-2 mb-2">
+        {/* Right: preview + layers together */}
+        <div className="flex flex-col gap-3 min-w-0 lg:min-h-0">
+          <div className="bg-white dark:bg-gray-800 rounded-xl border border-gray-200/60 dark:border-gray-700/60 p-2 flex flex-col lg:flex-1 lg:min-h-0">
+            <div className="flex items-center justify-between gap-2 mb-1.5">
               <p className="text-xs text-gray-500 dark:text-gray-400 truncate">
-                {formatTime(playhead)} / {formatTime(duration)} · {aspectMeta.width}×{aspectMeta.height}
+                {aspectMeta.width}×{aspectMeta.height}
                 {active ? ` · Página ${active.index + 1}` : ''}
               </p>
               <div className="flex items-center gap-1 shrink-0">
@@ -987,8 +1497,8 @@ function VideoEditor() {
                 <button
                   type="button"
                   className="btn btn-xs border border-gray-200 dark:border-gray-700 px-2 min-w-14"
-                  onClick={() => setPreviewZoom(0.65)}
-                  title="Reset zoom"
+                  onClick={() => setPreviewZoom(1)}
+                  title="Fit to the panel (Ctrl + scroll also zooms)"
                 >
                   {Math.round(zoom * 100)}%
                 </button>
@@ -1003,80 +1513,144 @@ function VideoEditor() {
               </div>
             </div>
 
+            {(status || error || exportUrl) && (
+              <div className="flex items-center gap-3 text-xs mb-1.5" role="status">
+                {status && <p className="text-gray-600 dark:text-gray-300 truncate" title={status}>{status}</p>}
+                {error && <p className="text-red-500 truncate" title={error}>{error}</p>}
+                {exportUrl && (
+                  <button
+                    type="button"
+                    className="text-violet-500 underline shrink-0"
+                    onClick={() => triggerDownload(exportUrl, exportUrl.split('/').pop())}
+                  >
+                    Download again
+                  </button>
+                )}
+              </div>
+            )}
+
             <div
-              className="relative w-full h-[600px] rounded-lg bg-gray-950 overflow-auto"
-              onWheel={(e) => {
-                if (!(e.ctrlKey || e.metaKey)) return;
-                e.preventDefault();
-                bumpZoom(e.deltaY < 0 ? 0.08 : -0.08);
-              }}
+              className="relative w-full h-[50vh] lg:h-auto lg:flex-1 lg:min-h-0 rounded-lg bg-gray-950 overflow-hidden"
+              style={{ containerType: 'size' }}
             >
-              <div className="min-h-full min-w-full flex items-center justify-center p-3">
-                <div
-                  className={`relative bg-black rounded-md overflow-hidden shadow-lg ${aspectMeta.className}`}
-                  style={{
-                    width: aspect === '9:16' ? 280 : 560,
-                    transform: `scale(${zoom})`,
-                    transformOrigin: 'center center',
-                  }}
-                >
-                  <video
-                    ref={videoRef}
-                    className="absolute inset-0 w-full h-full object-contain"
-                    playsInline
-                    muted={false}
-                  />
-                  {!pages.length && (
-                    <div className="absolute inset-0 flex items-center justify-center text-xs text-gray-400 p-4 text-center">
-                      Add video pages to start the timeline
-                    </div>
-                  )}
+              <div
+                className="absolute inset-0 overflow-auto"
+                onWheel={(e) => {
+                  if (!(e.ctrlKey || e.metaKey)) return;
+                  e.preventDefault();
+                  bumpZoom(e.deltaY < 0 ? 0.08 : -0.08);
+                }}
+              >
+                <div className="w-max min-w-full min-h-full grid place-items-center p-2">
+                  <div
+                    data-testid="canvas"
+                    className={`relative bg-black overflow-hidden shadow-lg ${canvasDrop ? 'ring-2 ring-violet-500' : ''}`}
+                    style={{
+                      // 100% zoom = largest size that fits the panel.
+                      width: `calc(min(100cqw - 18px, (100cqh - 18px) * ${canvasRatio}) * ${zoom})`,
+                      aspectRatio: `${aspectMeta.width} / ${aspectMeta.height}`,
+                    }}
+                    onPointerDown={() => setSelectedOverlayId(null)}
+                    onDragOver={(e) => {
+                      e.preventDefault();
+                      setCanvasDrop(true);
+                    }}
+                    onDragLeave={(e) => {
+                      if (!e.currentTarget.contains(e.relatedTarget)) setCanvasDrop(false);
+                    }}
+                    onDrop={onCanvasDrop}
+                  >
+                    <video
+                      ref={videoRef}
+                      className={`absolute inset-0 w-full h-full object-contain ${activeIsImage ? 'invisible' : ''}`}
+                      playsInline
+                      muted={false}
+                    />
+                    {activeIsImage && (
+                      <img
+                        src={active.page.url}
+                        alt={active.page.name}
+                        draggable={false}
+                        className="absolute inset-0 w-full h-full object-contain"
+                      />
+                    )}
+                    {active && (
+                      <OverlayLayer
+                        overlays={active.page.overlays.filter((o) => overlayVisibleAt(o, active.localTime, active.duration))}
+                        canvasRatio={canvasRatio}
+                        selectedId={selectedOverlayId}
+                        onSelect={(id) => {
+                          setPlaying(false);
+                          setSelectedId(active.page.id);
+                          setSelectedOverlayId(id);
+                          openPanel('page');
+                          if (active.page.overlays.find((o) => o.id === id)?.text) openPanel('text');
+                        }}
+                        onEditText={editText}
+                        onChange={(id, patch) => updateOverlay(active.page.id, id, patch)}
+                        onRemove={(id) => removeOverlay(active.page.id, id)}
+                      />
+                    )}
+                    {!pages.length && (
+                      <div className="absolute inset-0 flex items-center justify-center text-xs text-gray-400 p-4 text-center">
+                        Add videos or images to start the timeline
+                      </div>
+                    )}
+                  </div>
                 </div>
               </div>
             </div>
             <audio ref={musicRef} preload="auto" className="hidden" />
-            <p className="mt-1 text-[10px] text-gray-400 text-center">Ctrl + scroll to zoom</p>
           </div>
 
-          <div className="flex items-center justify-center gap-3">
-            <button
-              type="button"
-              disabled={!pages.length || exporting}
-              onClick={() => setPlaying((p) => !p)}
-              className="btn bg-violet-500 hover:bg-violet-600 text-white disabled:opacity-50 px-8"
-            >
-              {playing ? 'Pause' : 'Play'}
-            </button>
-            <span className="text-xs text-gray-400">
-              {formatTime(playhead)} / {formatTime(duration)}
-            </span>
-          </div>
-
-          <div className="bg-white dark:bg-gray-800 rounded-xl border border-gray-200/60 dark:border-gray-700/60 p-4">
-            <div className="flex items-center justify-between mb-3">
-              <h2 className="text-sm font-semibold text-gray-800 dark:text-gray-100">Layers</h2>
-              <p className="text-xs text-gray-400">
-                Pages: edge-drag trim · thumbnail · × delete · Music: drag points
-              </p>
+          <div className="bg-white dark:bg-gray-800 rounded-xl border border-gray-200/60 dark:border-gray-700/60 px-3 py-2 lg:shrink-0">
+            <div className="flex items-center justify-between gap-3 mb-1.5">
+              <div className="flex items-center gap-3 min-w-0">
+                <button
+                  type="button"
+                  disabled={!pages.length || exporting}
+                  onClick={() => setPlaying((p) => !p)}
+                  className="btn-sm bg-violet-500 hover:bg-violet-600 text-white disabled:opacity-50 px-6"
+                >
+                  {playing ? 'Pause' : 'Play'}
+                </button>
+                <span className="text-xs text-gray-500 dark:text-gray-400 whitespace-nowrap tabular-nums">
+                  {formatTime(playhead)} / {formatTime(duration)}
+                </span>
+                <span className="hidden xl:block text-[11px] text-gray-400 truncate">
+                  Drag pages to reorder · drag edges to trim · drop images on the preview
+                </span>
+              </div>
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  className="btn btn-xs border border-gray-200 dark:border-gray-700 px-2"
+                  onClick={() => setTimelineScale((scale) => clampScale(scale / 1.4))}
+                  aria-label="Zoom out timeline"
+                >
+                  −
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-xs border border-gray-200 dark:border-gray-700 px-2"
+                  onClick={() => setTimelineScale(fitScale())}
+                  title="Show the whole project"
+                >
+                  Fit
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-xs border border-gray-200 dark:border-gray-700 px-2"
+                  onClick={() => setTimelineScale((scale) => clampScale(scale * 1.4))}
+                  aria-label="Zoom in timeline"
+                >
+                  +
+                </button>
+              </div>
             </div>
             {timelineBlock}
           </div>
 
-          {(status || error || exportUrl) && (
-            <div className="text-sm">
-              {status && <p className="text-gray-600 dark:text-gray-300">{status}</p>}
-              {error && <p className="text-red-500">{error}</p>}
-              {exportUrl && (
-                <button
-                  type="button"
-                  className="text-violet-500 underline"
-                  onClick={() => triggerDownload(exportUrl, exportUrl.split('/').pop())}
-                >
-                  Download again
-                </button>
-              )}
-            </div>
-          )}
         </div>
       </div>
     </AppShell>

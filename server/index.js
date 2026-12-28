@@ -26,7 +26,7 @@ const app = Fastify({ logger: true, bodyLimit: MAX_VIDEO_BYTES });
 
 await app.register(cors, { origin: true });
 await app.register(multipart, {
-  limits: { fileSize: MAX_VIDEO_BYTES, files: 40 },
+  limits: { fileSize: MAX_VIDEO_BYTES, files: 200 },
 });
 
 app.get('/api/health', async () => ({
@@ -167,9 +167,23 @@ app.post('/api/video/export', async (request, reply) => {
       if (!filePath) throw new Error(`Missing media for page ${index + 1}`);
       return {
         path: filePath,
+        kind: page.kind === 'image' ? 'image' : 'video',
         trimIn: page.trimIn,
         trimOut: page.trimOut,
         volume: page.volume,
+        overlays: (Array.isArray(page.overlays) ? page.overlays : []).map((overlay) => {
+          const overlayPath = saved.get(overlay.field);
+          if (!overlayPath) throw new Error(`Missing image on top of page ${index + 1}`);
+          return {
+            path: overlayPath,
+            x: overlay.x,
+            y: overlay.y,
+            w: overlay.w,
+            rotation: overlay.rotation,
+            start: overlay.start,
+            end: overlay.end,
+          };
+        }),
       };
     });
 

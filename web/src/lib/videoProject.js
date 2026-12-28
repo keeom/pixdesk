@@ -1,3 +1,6 @@
+import { elementUrl } from './elements';
+import { DEFAULT_TEXT, layoutText } from './textOverlay';
+
 export const ASPECTS = {
   '16:9': { label: '16:9 Landscape', width: 1920, height: 1080, className: 'aspect-video' },
   '9:16': { label: '9:16 Shorts', width: 1080, height: 1920, className: 'aspect-[9/16]' },
@@ -23,6 +26,27 @@ export const EXPORT_QUALITIES = [
     sizes: { '16:9': '854×480', '9:16': '480×854' },
   },
 ];
+
+/** Formats that both the browser preview and the server export (sharp) can decode. */
+const IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'image/avif'];
+export const IMAGE_ACCEPT = IMAGE_TYPES.join(',');
+/** Drag-and-drop payload types used inside the editor. */
+export const SESSION_IMAGE_TYPE = 'application/x-pixdesk-image';
+export const PAGE_DRAG_TYPE = 'application/x-pixdesk-page';
+export const IMAGE_DEFAULT_DURATION = 5;
+export const IMAGE_MAX_DURATION = 300;
+
+const VIDEO_EXTENSIONS = /\.(mp4|m4v|mov|webm|mkv)$/i;
+
+/** 'video' | 'image' | 'audio' | null (unsupported) */
+export function mediaKind(file) {
+  if (IMAGE_TYPES.includes(file.type)) return 'image';
+  if (file.type.startsWith('video/')) return 'video';
+  if (file.type.startsWith('audio/')) return 'audio';
+  // Some browsers report no type for containers such as .mkv.
+  if (!file.type && VIDEO_EXTENSIONS.test(file.name)) return 'video';
+  return null;
+}
 
 export function uid(prefix = 'id') {
   return `${prefix}-${Math.random().toString(36).slice(2, 9)}`;
@@ -153,6 +177,178 @@ export function captureVideoFrame(url, atTime = 0.15) {
   });
 }
 
+async function loadImage(file) {
+  const url = URL.createObjectURL(file);
+  try {
+    const img = new Image();
+    img.src = url;
+    await img.decode();
+    if (!img.naturalWidth || !img.naturalHeight) throw new Error('Empty image');
+    return { url, width: img.naturalWidth, height: img.naturalHeight };
+  } catch {
+    URL.revokeObjectURL(url);
+    throw new Error('Could not read image');
+  }
+}
+
+export const OVERLAY_MIN_WIDTH = 0.03;
+export const OVERLAY_MAX_WIDTH = 2;
+
+/** Overlay height as a fraction of the canvas height. */
+export function overlayHeight(overlay, canvasRatio) {
+  return overlay.w * overlay.ratio * canvasRatio;
+}
+
+/** Keep the size in range and the centre inside the canvas, so it can always be grabbed. */
+export function clampOverlay(overlay, canvasRatio) {
+  const w = Math.min(OVERLAY_MAX_WIDTH, Math.max(OVERLAY_MIN_WIDTH, overlay.w));
+  const h = overlayHeight({ ...overlay, w }, canvasRatio);
+  return {
+    ...overlay,
+    w,
+    x: Math.min(1 - w / 2, Math.max(-w / 2, overlay.x)),
+    y: Math.min(1 - h / 2, Math.max(-h / 2, overlay.y)),
+  };
+}
+
+/** Position and width after resizing to `width` without moving the centre. */
+export function scaleAroundCenter(overlay, width, canvasRatio) {
+  const w = Math.min(OVERLAY_MAX_WIDTH, Math.max(OVERLAY_MIN_WIDTH, width));
+  const dw = w - overlay.w;
+  return {
+    w,
+    x: overlay.x - dw / 2,
+    y: overlay.y - (dw * overlay.ratio * canvasRatio) / 2,
+  };
+}
+
+/**
+ * Image placed on top of a page. x, y (top-left) and w are fractions of the
+ * canvas; ratio is the image's height / width. canvasRatio is width / height.
+ * rotation is in degrees, clockwise around the centre. start / end are seconds
+ * from the start of the page; end = null means until the page ends.
+ */
+export async function makeOverlayFromFile(file, canvasRatio) {
+  const { url, width, height } = await loadImage(file);
+  return createOverlay({ name: file.name, file, url, ratio: height / width }, canvasRatio);
+}
+
+/** Shape, icon or emoji. It has no file: it is drawn at its final size on export. */
+export function makeOverlayFromElement(element, color, canvasRatio) {
+  return createOverlay(
+    {
+      name: element.label,
+      element,
+      color,
+      url: elementUrl(element, color),
+      ratio: element.height / element.width,
+    },
+    canvasRatio,
+  );
+}
+
+/** Layout units per font size, see textOverlay.js */
+const TEXT_UNITS = 100;
+const DEFAULT_TEXT_WIDTH = 0.85;
+
+/** Font size as a fraction of the canvas width. */
+export function textFontSize(overlay) {
+  return (overlay.w / overlay.textWidth) * TEXT_UNITS;
+}
+
+/** Overlay width that gives a font size (fraction of the canvas width). */
+export function textOverlayWidth(overlay, fontSize) {
+  return (fontSize * overlay.textWidth) / TEXT_UNITS;
+}
+
+/** Apply text changes and measure again, keeping the font size and the centre. */
+export function updateTextOverlay(overlay, patch, canvasRatio) {
+  const text = { ...overlay.text, ...patch };
+  const { width, height } = layoutText(text);
+  const w = (overlay.w * width) / overlay.textWidth;
+  const ratio = height / width;
+  const next = {
+    ...overlay,
+    name: text.content.trim().slice(0, 40) || 'Text',
+    text,
+    textWidth: width,
+    ratio,
+    w,
+    x: overlay.x + (overlay.w - w) / 2,
+    y: overlay.y + (overlayHeight(overlay, canvasRatio) - w * ratio * canvasRatio) / 2,
+  };
+  return clampOverlay(next, canvasRatio);
+}
+
+export function makeOverlayFromText(preset, canvasRatio) {
+  // Portrait videos are narrower, so the same text needs a larger share of the width.
+  const fontSize = canvasRatio < 1 ? preset.size * 1.6 : preset.size;
+  const text = { ...DEFAULT_TEXT, ...preset.text, wrap: Math.max(4, Math.round(DEFAULT_TEXT_WIDTH / fontSize)) };
+  const { width, height } = layoutText(text);
+  const overlay = createOverlay({ name: text.content, text, textWidth: width, ratio: height / width }, canvasRatio);
+  return { ...overlay, ...scaleAroundCenter(overlay, textOverlayWidth(overlay, fontSize), canvasRatio) };
+}
+
+function createOverlay(source, canvasRatio) {
+  const { ratio } = source;
+  const w = Math.max(OVERLAY_MIN_WIDTH, Math.min(0.4, 0.4 / (ratio * canvasRatio)));
+  const h = w * ratio * canvasRatio;
+  return {
+    id: uid('overlay'),
+    ...source,
+    w,
+    x: (1 - w) / 2,
+    y: (1 - h) / 2,
+    rotation: 0,
+    start: 0,
+    end: null,
+  };
+}
+
+export const OVERLAY_MIN_DURATION = 0.1;
+
+/** Seconds the overlay is shown, limited to the current length of its page. */
+export function overlayRange(overlay, pageDur) {
+  const start = Math.min(Math.max(0, overlay.start), Math.max(0, pageDur - OVERLAY_MIN_DURATION));
+  const end = overlay.end === null ? pageDur : Math.min(pageDur, overlay.end);
+  return { start, end: Math.max(start + OVERLAY_MIN_DURATION, end) };
+}
+
+export function overlayVisibleAt(overlay, localTime, pageDur) {
+  const { start, end } = overlayRange(overlay, pageDur);
+  return localTime >= start && (localTime < end || end >= pageDur);
+}
+
+/** Degrees in (-180, 180]. */
+export function normalizeRotation(degrees) {
+  const d = ((degrees % 360) + 360) % 360;
+  return d > 180 ? d - 360 : d;
+}
+
+/** Second at which a page starts on the timeline. */
+export function pageStart(pages, id) {
+  const index = pages.findIndex((page) => page.id === id);
+  return totalDuration(pages.slice(0, Math.max(0, index)));
+}
+
+/** Still image page: `duration` is only the upper limit; trimOut is how long it shows. */
+export async function makeImagePageFromFile(file) {
+  const { url } = await loadImage(file);
+  return {
+    id: uid('page'),
+    kind: 'image',
+    name: file.name,
+    file,
+    url,
+    posterUrl: url,
+    duration: IMAGE_MAX_DURATION,
+    trimIn: 0,
+    trimOut: IMAGE_DEFAULT_DURATION,
+    volume: 1,
+    overlays: [],
+  };
+}
+
 export async function makePageFromFile(file) {
   const duration = await readMediaDuration(file);
   const url = URL.createObjectURL(file);
@@ -164,6 +360,7 @@ export async function makePageFromFile(file) {
   }
   return {
     id: uid('page'),
+    kind: 'video',
     name: file.name,
     file,
     url,
@@ -172,6 +369,7 @@ export async function makePageFromFile(file) {
     trimIn: 0,
     trimOut: duration,
     volume: 1,
+    overlays: [],
   };
 }
 

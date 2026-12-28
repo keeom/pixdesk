@@ -27,6 +27,8 @@ Please keep this attribution when you fork or redistribute Pixdesk.
 - Hand off a cutout from Remove background into the thumbnail editor
 - Download PNG/JPG or save into a local `exports/` folder via the Node API
 - Video editor: page timeline, trim clips, music layer, video/music volume, export 16:9 or 9:16 MP4
+- **Text**: ready-made styles, 16 fonts, color, gradient, outline, shadow, background, spacing, and timing on the page
+- **Elements**: searchable shapes, blobs, icons, flags, logos and emoji (Spanish or English), bundled for offline use — see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
 - **Clipdesk handoff**: import downloaded clips into the video editor (`CLIPDESK_URL`, default `http://127.0.0.1:8765`)
 - **Leviatan account** (optional): Google sign-in via `leviatan-auth` (`VITE_LEVIATAN_AUTH_URL`, default `http://127.0.0.1:8790`)
 - Docker-ready

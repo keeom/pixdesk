@@ -1,8 +1,9 @@
 import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
+import elementsCatalog from './elementsCatalog.js'
 
 export default defineConfig({
-  plugins: [react()],
+  plugins: [react(), elementsCatalog()],
   server: {
     port: 5173,
     proxy: {

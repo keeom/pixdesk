@@ -22,8 +22,14 @@
     "tailwind-merge": "^2.5.5"
   },
   "devDependencies": {
+    "@iconify-json/circle-flags": "^1.2.15",
+    "@iconify-json/flag": "^1.2.18",
+    "@iconify-json/fluent-emoji-flat": "^1.2.6",
+    "@iconify-json/logos": "^1.2.21",
+    "@phosphor-icons/core": "^2.1.1",
     "@tailwindcss/postcss": "^4.0.0",
     "@vitejs/plugin-react": "^4.2.1",
+    "emojibase-data": "^18.0.0",
     "postcss": "^8.4.32",
     "tailwindcss": "^4.0.0",
     "vite": "^6.0.3"
