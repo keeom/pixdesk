@@ -51,7 +51,7 @@ app.get('/api/clipdesk/file', async (request, reply) => {
     const name = String(request.query.name || '');
     const { contentType, body, filename } = await streamClipdeskFile(name, request.query.output || '');
     reply.header('content-type', contentType);
-    reply.header('content-disposition', `inline; filename="${filename.replace(/"/g, '')}"`);
+    reply.header('content-disposition', `inline; filename*=UTF-8''${encodeURIComponent(filename)}`);
     return reply.send(body);
   } catch (err) {
     return reply.code(err.status || 502).send({ error: err.message || 'Clipdesk file failed' });

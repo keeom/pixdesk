@@ -1,4 +1,5 @@
-import { Readable } from 'node:stream';
+import http from 'node:http';
+import https from 'node:https';
 
 const VIDEO_EXT = new Set(['.mp4', '.webm', '.mkv', '.mov', '.m4v']);
 
@@ -12,11 +13,16 @@ function isVideoName(name) {
   return dot >= 0 && VIDEO_EXT.has(lower.slice(dot));
 }
 
-async function clipdeskFetch(path, search = {}) {
+function clipdeskUrl(path, search = {}) {
   const url = new URL(path, `${clipdeskBaseUrl()}/`);
   for (const [key, value] of Object.entries(search)) {
     if (value != null && value !== '') url.searchParams.set(key, String(value));
   }
+  return url;
+}
+
+async function clipdeskFetch(path, search) {
+  const url = clipdeskUrl(path, search);
   const response = await fetch(url, { signal: AbortSignal.timeout(30_000) });
   return { url, response };
 }
@@ -62,6 +68,22 @@ export async function listClipdeskVideos(output = '') {
   };
 }
 
+/**
+ * GET as a Node stream. Not fetch: when the browser reads slower than Clipdesk
+ * sends, Node's fetch can fail an internal assertion and take the server down.
+ */
+function openStream(url) {
+  return new Promise((resolve, reject) => {
+    const client = url.protocol === 'https:' ? https : http;
+    const request = client.get(url, resolve);
+    request.on('error', reject);
+    // Only until the response starts: a large file may take long to transfer.
+    const timer = setTimeout(() => request.destroy(new Error('Clipdesk did not respond')), 30_000);
+    request.on('close', () => clearTimeout(timer));
+    request.on('response', () => clearTimeout(timer));
+  });
+}
+
 export async function streamClipdeskFile(name, output = '') {
   const safe = String(name || '').trim();
   if (!safe || safe.includes('..') || safe.includes('/') || safe.includes('\\')) {
@@ -69,13 +91,17 @@ export async function streamClipdeskFile(name, output = '') {
     error.status = 400;
     throw error;
   }
-  const { response } = await clipdeskFetch(`/files/${encodeURIComponent(safe)}`, { output });
-  if (!response.ok) {
-    const error = new Error(response.status === 404 ? 'File not found in Clipdesk' : 'Clipdesk file failed');
-    error.status = response.status;
+  const response = await openStream(clipdeskUrl(`/files/${encodeURIComponent(safe)}`, { output }));
+  if (response.statusCode !== 200) {
+    response.resume();
+    const missing = response.statusCode === 404;
+    const error = new Error(missing ? 'File not found in Clipdesk' : 'Clipdesk file failed');
+    error.status = missing ? 404 : 502;
     throw error;
   }
-  const contentType = response.headers.get('content-type') || 'application/octet-stream';
-  const body = response.body ? Readable.fromWeb(response.body) : Readable.from([]);
-  return { contentType, body, filename: safe };
+  return {
+    contentType: response.headers['content-type'] || 'application/octet-stream',
+    body: response,
+    filename: safe,
+  };
 }
