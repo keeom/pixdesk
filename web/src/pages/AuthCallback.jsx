@@ -34,7 +34,7 @@ function AuthCallback() {
   return (
     <div className="min-h-screen flex items-center justify-center px-4 bg-gray-100 dark:bg-gray-900">
       <div className="max-w-md w-full text-center space-y-3">
-        <p className="text-sm text-gray-500 dark:text-gray-400">Leviatan Core</p>
+        <p className="text-sm text-gray-500 dark:text-gray-400">KeeOm</p>
         <h1 className="text-xl font-semibold text-gray-800 dark:text-gray-100">
           {error ? 'Sign-in failed' : 'Signing you in…'}
         </h1>
@@ -42,7 +42,7 @@ function AuthCallback() {
           <>
             <p className="text-sm text-rose-500">{error}</p>
             <Link className="text-sm text-cyan-600 hover:underline" to="/">
-              Back to Pixdesk
+              Back to KeeAksha
             </Link>
           </>
         ) : (

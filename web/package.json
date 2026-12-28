@@ -1,9 +1,9 @@
 {
-  "name": "pixdesk-web",
+  "name": "keeaksha-web",
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Pixdesk UI based on Mosaic Lite by Cruip — https://github.com/cruip/tailwind-dashboard-template",
+  "description": "KeeAksha UI based on Mosaic Lite by Cruip — https://github.com/cruip/tailwind-dashboard-template",
   "license": "GPL-3.0-or-later",
   "scripts": {
     "dev": "vite",

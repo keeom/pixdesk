@@ -1,8 +1,8 @@
 services:
   web:
     build: .
-    image: pixdesk:latest
-    container_name: pixdesk
+    image: keeaksha:latest
+    container_name: keeaksha
     ports:
       - "${PORT:-8787}:8787"
     environment:

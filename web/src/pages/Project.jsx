@@ -55,7 +55,7 @@ function Project() {
   return <VideoEditor key={project.id} project={project} />;
 }
 
-/** /video?from=clipdesk&name=… — the “Open in Pixdesk” link of Clipdesk. */
+/** /video?from=clipdesk&name=… — the “Open in KeeAksha” link of Clipdesk. */
 export function ClipdeskImport() {
   const navigate = useNavigate();
   const [params] = useSearchParams();

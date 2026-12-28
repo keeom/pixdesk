@@ -149,7 +149,7 @@ function logoEntries() {
 /** Vite plugin: builds the catalog from the npm packages, so only what the panel needs is shipped. */
 export default function elementsCatalog() {
   return {
-    name: 'pixdesk-elements-catalog',
+    name: 'keeaksha-elements-catalog',
     resolveId: (id) => (id === VIRTUAL_ID ? RESOLVED_ID : null),
     load(id) {
       if (id !== RESOLVED_ID) return null;

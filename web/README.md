@@ -1,6 +1,6 @@
-# Pixdesk web UI
+# KeeAksha web UI
 
-React + Vite frontend for Pixdesk.
+React + Vite frontend for KeeAksha.
 
 Based on **Mosaic Lite** by Cruip: [https://github.com/cruip/tailwind-dashboard-template](https://github.com/cruip/tailwind-dashboard-template)
 

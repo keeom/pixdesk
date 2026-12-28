@@ -11,8 +11,8 @@ function Header() {
         <Link to="/" className="flex items-center gap-3">
           <img src={logo} alt="" className="w-7 h-7 rounded object-cover ring-1 ring-cyan-400/30" />
           <span className="leading-tight">
-            <span className="text-sm font-semibold text-gray-800 dark:text-gray-100 block">Pixdesk</span>
-            <span className="text-[10px] text-cyan-500/90">Powered by Leviatan Core</span>
+            <span className="text-sm font-semibold text-gray-800 dark:text-gray-100 block">KeeAksha</span>
+            <span className="text-[10px] text-cyan-500/90">Powered by KeeOm</span>
           </span>
         </Link>
         <div className="flex items-center space-x-3">

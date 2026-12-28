@@ -378,7 +378,7 @@ export async function exportVideoProject({ workDir, aspect, pages, music, qualit
     workDir,
   );
 
-  const finalName = `pixdesk-video-${randomUUID().slice(0, 8)}.mp4`;
+  const finalName = `keeaksha-video-${randomUUID().slice(0, 8)}.mp4`;
   const finalPath = path.join(workDir, finalName);
 
   if (!music?.path) {

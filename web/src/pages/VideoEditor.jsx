@@ -770,13 +770,13 @@ function VideoEditor({ project }) {
 
   /** The project name, without the characters that file systems reject. */
   function downloadName(extension) {
-    return `${name.replace(/[\\/:*?"<>|]+/g, ' ').trim() || 'pixdesk'}.${extension}`;
+    return `${name.replace(/[\\/:*?"<>|]+/g, ' ').trim() || 'keeaksha'}.${extension}`;
   }
 
   function triggerDownload(url, filename) {
     const a = document.createElement('a');
     a.href = url;
-    a.download = filename || 'pixdesk-video.mp4';
+    a.download = filename || 'keeaksha-video.mp4';
     a.rel = 'noopener';
     document.body.appendChild(a);
     a.click();

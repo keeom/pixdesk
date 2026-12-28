@@ -1,4 +1,4 @@
-/** Basic shapes drawn by Pixdesk. Everything uses currentColor so it can be recoloured. */
+/** Basic shapes drawn by KeeAksha. Everything uses currentColor so it can be recoloured. */
 
 const fixed = (n) => Number(n.toFixed(1));
 

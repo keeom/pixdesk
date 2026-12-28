@@ -4,20 +4,20 @@ function TemplateCredit({ className = '' }) {
   return (
     <div className={`space-y-3 ${className}`}>
       <a
-        href="https://github.com/LeviatanCore"
+        href="https://github.com/keeom"
         target="_blank"
         rel="noreferrer"
         className="inline-flex items-center gap-2.5 group"
       >
         <img
           src={logo}
-          alt="Leviatan Core"
+          alt="KeeOm"
           className="w-8 h-8 rounded-md object-cover ring-1 ring-cyan-400/40"
         />
         <span className="text-sm text-gray-600 dark:text-gray-300">
           Powered by{' '}
           <span className="font-semibold text-cyan-500 group-hover:text-cyan-400">
-            Leviatan Core
+            KeeOm
           </span>
         </span>
       </a>

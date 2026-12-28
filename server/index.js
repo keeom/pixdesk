@@ -31,7 +31,7 @@ await app.register(multipart, {
 
 app.get('/api/health', async () => ({
   ok: true,
-  name: 'pixdesk',
+  name: 'keeaksha',
   exportDir: EXPORT_DIR,
   clipdesk: await clipdeskStatus(),
 }));
@@ -77,7 +77,7 @@ app.get('/api/exports', async () => {
 app.post('/api/export', async (request, reply) => {
   const parts = request.parts();
   let fileBuffer = null;
-  let filename = `pixdesk-${Date.now()}.png`;
+  let filename = `keeaksha-${Date.now()}.png`;
   let format = 'png';
   let width = null;
   let height = null;
@@ -100,7 +100,7 @@ app.post('/api/export', async (request, reply) => {
 
   const safeFormat = format === 'jpg' || format === 'jpeg' ? 'jpeg' : 'png';
   const ext = safeFormat === 'jpeg' ? 'jpg' : 'png';
-  const base = filename.replace(/\.[^.]+$/, '') || `pixdesk-${randomUUID().slice(0, 8)}`;
+  const base = filename.replace(/\.[^.]+$/, '') || `keeaksha-${randomUUID().slice(0, 8)}`;
   const outName = `${base}.${ext}`;
   const outPath = path.join(EXPORT_DIR, outName);
 
@@ -140,7 +140,7 @@ app.get('/exports/:name', async (request, reply) => {
 });
 
 app.post('/api/video/export', async (request, reply) => {
-  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pixdesk-video-'));
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'keeaksha-video-'));
   const saved = new Map();
   let project = null;
 
@@ -249,14 +249,14 @@ if (fs.existsSync(WEB_DIST)) {
   });
 } else {
   app.get('/', async () => ({
-    message: 'Pixdesk API is running. Start the Vite app in development, or build web/ for production.',
+    message: 'KeeAksha API is running. Start the Vite app in development, or build web/ for production.',
     health: '/api/health',
   }));
 }
 
 try {
   await app.listen({ port: PORT, host: HOST });
-  console.log(`Pixdesk server on http://${HOST}:${PORT}`);
+  console.log(`KeeAksha server on http://${HOST}:${PORT}`);
   console.log('UI based on Mosaic Lite — https://github.com/cruip/tailwind-dashboard-template');
 } catch (err) {
   app.log.error(err);

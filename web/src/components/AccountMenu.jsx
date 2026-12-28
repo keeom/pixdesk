@@ -55,7 +55,7 @@ function AccountMenu() {
         >
           <div ref={panel} className="px-3 space-y-2">
             <p className="text-xs text-gray-500 dark:text-gray-400 pt-1">
-              Leviatan account — optional. Media never leaves this PC.
+              KeeOm account — optional. Media never leaves this PC.
             </p>
             {authConfig.google ? (
               <a

@@ -1,14 +1,14 @@
 {
-  "name": "pixdesk",
+  "name": "keeaksha",
   "version": "0.1.0",
   "private": true,
   "description": "Local image tools for creators — background removal and Shorts thumbnails. UI based on Mosaic Lite by Cruip.",
   "license": "GPL-3.0-or-later",
-  "author": "Leviatan Core",
-  "homepage": "https://github.com/LeviatanCore/Pixdesk",
+  "author": "KeeOm",
+  "homepage": "https://github.com/keeom/pixdesk",
   "repository": {
     "type": "git",
-    "url": "https://github.com/LeviatanCore/Pixdesk.git"
+    "url": "https://github.com/keeom/pixdesk.git"
   },
   "workspaces": [
     "web",
