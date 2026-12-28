@@ -7,7 +7,7 @@
 
 > Part of an open-source toolkit for **streamers, video editors, and content creators** — built to simplify workflows, automate repetitive tasks, and make content creation easier.
 
-**Pixdesk** is a local web app for creator media tasks: remove backgrounds, compose YouTube Shorts thumbnails (9:16), and edit short videos with a Canva-style page timeline, background music, and volume controls. Files stay on your computer. Optional **Leviatan** Google sign-in (shared with Clipdesk) unlocks synced prefs and future Pro features — media is never uploaded.
+**Pixdesk** is a local web app for creator media tasks: create short videos and thumbnails (16:9 or 9:16) in one Canva-style editor, with text, elements, music and background removal. Files stay on your computer. Optional **Leviatan** Google sign-in (shared with Clipdesk) unlocks synced prefs and future Pro features — media is never uploaded.
 
 **Powered by [Leviatan Core](https://github.com/LeviatanCore).**
 
@@ -22,11 +22,10 @@ Please keep this attribution when you fork or redistribute Pixdesk.
 
 ## Features
 
-- **Remove background** — runs in the browser with `@imgly/background-removal` (local model, no API key)
-- **Shorts thumbnails** — 1080×1920 canvas with subject image, title, subtitle, and background color
-- Hand off a cutout from Remove background into the thumbnail editor
-- Download PNG/JPG or save into a local `exports/` folder via the Node API
-- Video editor: page timeline, trim clips, music layer, video/music volume, export 16:9 or 9:16 MP4
+- **Projects**: the home page lists your work with a thumbnail. Everything is saved automatically in the browser (IndexedDB), media included, so clearing the browser data deletes it
+- **Video**: page timeline with clips, images and blank pages, trimming, music layer, and MP4 export
+- **Thumbnail**: the same editor for a single image, exported as PNG or JPG
+- **Remove background** from any image placed on a page, and restore it later. Runs in the browser with `@imgly/background-removal` (no API key; the first use downloads the model, about 100 MB)
 - **Text**: ready-made styles, 16 fonts, color, gradient, outline, shadow, background, spacing, and timing on the page
 - **Elements**: searchable shapes, blobs, icons, flags, logos and emoji (Spanish or English), bundled for offline use — see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
 - **Clipdesk handoff**: import downloaded clips into the video editor (`CLIPDESK_URL`, default `http://127.0.0.1:8765`)
@@ -53,7 +52,7 @@ npm run dev
 
 1. Run Clipdesk (`./web` → :8765) and Pixdesk (`npm run dev`)
 2. Download a video in Clipdesk
-3. Click **Abrir en Pixdesk** (or in Pixdesk → Video editor → Add media → From Clipdesk)
+3. Click **Abrir en Pixdesk** (or, in a Pixdesk video project, **Media → Your Clipdesk downloads**)
 
 Optional: `CLIPDESK_URL=http://127.0.0.1:8765` for the Pixdesk server, `PIXDESK_URL=http://127.0.0.1:5173` for Clipdesk.
 

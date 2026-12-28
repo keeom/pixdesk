@@ -164,10 +164,12 @@ app.post('/api/video/export', async (request, reply) => {
     const pages = project.pages.map((page, index) => {
       const field = page.field || `page_${index}`;
       const filePath = saved.get(field);
-      if (!filePath) throw new Error(`Missing media for page ${index + 1}`);
+      const isColor = page.kind === 'color';
+      if (!filePath && !isColor) throw new Error(`Missing media for page ${index + 1}`);
       return {
         path: filePath,
-        kind: page.kind === 'image' ? 'image' : 'video',
+        kind: isColor || page.kind === 'image' ? page.kind : 'video',
+        color: page.color,
         trimIn: page.trimIn,
         trimOut: page.trimOut,
         volume: page.volume,

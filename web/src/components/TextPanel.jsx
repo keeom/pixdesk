@@ -74,14 +74,15 @@ function PresetTile({ preset, disabled, onAdd }) {
       onClick={() => onAdd(preset)}
       title={preset.label}
       aria-label={`Add ${preset.label}`}
-      className="h-12 rounded-lg bg-gray-700 p-1.5 border border-transparent hover:border-violet-400 disabled:opacity-50"
+      className="h-14 rounded-lg bg-gray-700 p-1.5 border border-transparent hover:border-violet-400 disabled:opacity-50"
     >
       <TextCanvas text={text} pixelWidth={220} className="w-full h-full object-contain" />
     </button>
   );
 }
 
-function TextEditor({ text, fontSize, focusRequest, handledFocus, onChange, onFontSize }) {
+/** Everything about one text: content, font, colors and effects. */
+export function TextEditor({ text, fontSize, focusRequest, handledFocus, onChange, onFontSize }) {
   const inputRef = useRef(null);
   const [sizeDraft, setSizeDraft] = useState(null);
 
@@ -100,7 +101,7 @@ function TextEditor({ text, fontSize, focusRequest, handledFocus, onChange, onFo
   }
 
   return (
-    <div className="space-y-2.5 pt-3 border-t border-gray-100 dark:border-gray-700/60">
+    <div className="space-y-2.5">
       <textarea
         ref={inputRef}
         rows={3}
@@ -250,16 +251,16 @@ function TextEditor({ text, fontSize, focusRequest, handledFocus, onChange, onFo
   );
 }
 
-function TextPanel({ targetPage, overlay, fontSize, focusRequest, onAdd, onChange, onFontSize }) {
+/** Ready-made styles to add a text. */
+function TextPanel({ targetPage, onAdd }) {
   // Built once: the editor re-renders on every playback frame.
-  const handledFocus = useRef(0);
   const onAddRef = useRef(onAdd);
   useEffect(() => {
     onAddRef.current = onAdd;
   });
   const presets = useMemo(
     () => (
-      <div className="grid grid-cols-3 gap-1.5">
+      <div className="grid grid-cols-2 gap-2">
         {TEXT_PRESETS.map((preset) => (
           <PresetTile key={preset.id} preset={preset} disabled={!targetPage} onAdd={(p) => onAddRef.current(p)} />
         ))}
@@ -269,24 +270,13 @@ function TextPanel({ targetPage, overlay, fontSize, focusRequest, onAdd, onChang
   );
 
   return (
-    <div className="space-y-3 pt-3">
-      {!targetPage && (
-        <p className="text-[11px] text-gray-400">Add a video or image page first, then place text on it.</p>
-      )}
+    <div className="space-y-3">
+      <p className="text-[11px] text-gray-400">
+        {targetPage
+          ? 'Pick a style and type. Double-click a text in the preview to edit it.'
+          : 'Add a video, an image or a blank page first, then place text on it.'}
+      </p>
       {presets}
-      {overlay ? (
-        <TextEditor
-          key={overlay.id}
-          text={overlay.text}
-          fontSize={fontSize}
-          focusRequest={focusRequest}
-          handledFocus={handledFocus}
-          onChange={onChange}
-          onFontSize={onFontSize}
-        />
-      ) : (
-        targetPage && <p className="text-[11px] text-gray-400">Pick a style to add text, or select a text to edit it.</p>
-      )}
     </div>
   );
 }

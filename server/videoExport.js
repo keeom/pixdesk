@@ -152,10 +152,15 @@ function withOverlays(base, layers) {
   return `${chain};[base${layers.length}]format=yuv420p[v]`;
 }
 
-/** Still image → clip with silent audio, same stream layout as the video clips. */
+/** Still image or plain color → clip with silent audio, same stream layout as the video clips. */
 async function renderImageClip({ page, layers, index, duration, out, workDir, quality }) {
-  const { width, height, crf, preset, audioBitrate } = quality;
+  const { width, height } = quality;
   const frame = path.join(workDir, `image-${String(index).padStart(3, '0')}.png`);
+  if (page.kind === 'color') {
+    if (!/^#[0-9a-f]{6}$/i.test(page.color || '')) throw new Error(`Invalid color on page ${index + 1}`);
+    await sharp({ create: { width, height, channels: 3, background: page.color } }).png().toFile(frame);
+    return renderStill({ frame, layers, duration, out, workDir, quality });
+  }
   try {
     await sharp(page.path)
       .rotate() // honour EXIF orientation, like the browser preview
@@ -167,6 +172,11 @@ async function renderImageClip({ page, layers, index, duration, out, workDir, qu
   } catch (err) {
     throw new Error(`Could not read image on page ${index + 1}: ${err.message}`);
   }
+  return renderStill({ frame, layers, duration, out, workDir, quality });
+}
+
+async function renderStill({ frame, layers, duration, out, workDir, quality }) {
+  const { crf, preset, audioBitrate } = quality;
   await run(
     ffmpegPath,
     [
@@ -252,7 +262,7 @@ function ensureAspect(aspect) {
 
 /**
  * Build an MP4 from ordered page clips + optional background music.
- * pages: [{ path, kind: 'video' | 'image', trimIn, trimOut, volume, overlays }]
+ * pages: [{ path, kind: 'video' | 'image' | 'color', trimIn, trimOut, volume, overlays }]
  * overlays: [{ path, x, y, w, rotation, start, end }] — see renderOverlay
  * music: { path, volume, trimIn } | null
  */
@@ -268,7 +278,7 @@ export async function exportVideoProject({ workDir, aspect, pages, music, qualit
   const clipPaths = [];
   for (let i = 0; i < pages.length; i += 1) {
     const page = pages[i];
-    const isImage = page.kind === 'image';
+    const isImage = page.kind !== 'video';
     const trimIn = isImage ? 0 : Math.max(0, Number(page.trimIn) || 0);
     const trimOut = Math.max(trimIn + 0.1, Number(page.trimOut) || trimIn + 0.1);
     const duration = isImage ? Math.min(IMAGE_MAX_DURATION, trimOut) : trimOut - trimIn;

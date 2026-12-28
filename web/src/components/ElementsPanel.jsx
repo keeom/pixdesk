@@ -61,7 +61,7 @@ function ElementsPanel({ targetPage, color, onAdd }) {
   const visible = results.slice(0, limit);
 
   return (
-    <div className="space-y-2 pt-3">
+    <div className="space-y-2">
       <input
         type="search"
         value={query}
@@ -96,7 +96,7 @@ function ElementsPanel({ targetPage, color, onAdd }) {
       {!targetPage && (
         <p className="text-[11px] text-gray-400">Add a video or image page first, then place elements on it.</p>
       )}
-      <div className="max-h-60 overflow-y-auto" data-testid="elements-grid">
+      <div data-testid="elements-grid">
         <div className="grid grid-cols-5 gap-1.5">
           {visible.map((element) => (
             <ElementTile

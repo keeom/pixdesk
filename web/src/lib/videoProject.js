@@ -30,8 +30,7 @@ export const EXPORT_QUALITIES = [
 /** Formats that both the browser preview and the server export (sharp) can decode. */
 const IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'image/avif'];
 export const IMAGE_ACCEPT = IMAGE_TYPES.join(',');
-/** Drag-and-drop payload types used inside the editor. */
-export const SESSION_IMAGE_TYPE = 'application/x-pixdesk-image';
+/** Drag-and-drop payload type for pages of the timeline. */
 export const PAGE_DRAG_TYPE = 'application/x-pixdesk-page';
 export const IMAGE_DEFAULT_DURATION = 5;
 export const IMAGE_MAX_DURATION = 300;
@@ -329,6 +328,34 @@ export function normalizeRotation(degrees) {
 export function pageStart(pages, id) {
   const index = pages.findIndex((page) => page.id === id);
   return totalDuration(pages.slice(0, Math.max(0, index)));
+}
+
+/** Whether white text would be hard to read on this `#rrggbb` color. */
+export function isLightColor(color) {
+  const [r, g, b] = [1, 3, 5].map((at) => parseInt(color.slice(at, at + 2), 16));
+  return 0.299 * r + 0.587 * g + 0.114 * b > 170;
+}
+
+/** Images and plain colours have no length of their own: trimOut is how long they show. */
+export function isStill(page) {
+  return page.kind !== 'video';
+}
+
+export function makeColorPage(color) {
+  return {
+    id: uid('page'),
+    kind: 'color',
+    name: 'Blank page',
+    color,
+    file: null,
+    url: null,
+    posterUrl: null,
+    duration: IMAGE_MAX_DURATION,
+    trimIn: 0,
+    trimOut: IMAGE_DEFAULT_DURATION,
+    volume: 1,
+    overlays: [],
+  };
 }
 
 /** Still image page: `duration` is only the upper limit; trimOut is how long it shows. */

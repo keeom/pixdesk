@@ -130,8 +130,8 @@ function elementSvg(element, color, pixelWidth = element.width) {
   );
 }
 
-export function elementUrl(element, color) {
-  return `data:image/svg+xml,${encodeURIComponent(elementSvg(element, color))}`;
+export function elementUrl(element, color, pixelWidth) {
+  return `data:image/svg+xml,${encodeURIComponent(elementSvg(element, color, pixelWidth))}`;
 }
 
 const MAX_RASTER_SIDE = 4096;

@@ -2,6 +2,7 @@ import React, { useEffect } from 'react';
 import {
   Routes,
   Route,
+  Navigate,
   useLocation
 } from 'react-router-dom';
 
@@ -9,9 +10,7 @@ import './css/style.css';
 
 import { AuthProvider } from './context/AuthContext';
 import Home from './pages/Home';
-import RemoveBg from './pages/RemoveBg';
-import Thumbnails from './pages/Thumbnails';
-import VideoEditor from './pages/VideoEditor';
+import Project, { ClipdeskImport } from './pages/Project';
 import AuthCallback from './pages/AuthCallback';
 
 function App() {
@@ -27,10 +26,10 @@ function App() {
     <AuthProvider>
       <Routes>
         <Route path="/" element={<Home />} />
-        <Route path="/remove-bg" element={<RemoveBg />} />
-        <Route path="/thumbnails" element={<Thumbnails />} />
-        <Route path="/video" element={<VideoEditor />} />
+        <Route path="/project/:id" element={<Project />} />
+        <Route path="/video" element={<ClipdeskImport />} />
         <Route path="/auth/callback" element={<AuthCallback />} />
+        <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>
     </AuthProvider>
   );

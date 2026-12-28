@@ -1,6 +1,5 @@
-import React, { useEffect, useRef, useState } from 'react';
-import { listHistory, subscribeHistory } from '../lib/sessionImageHistory';
-import { IMAGE_ACCEPT, SESSION_IMAGE_TYPE } from '../lib/videoProject';
+import React, { useRef, useState } from 'react';
+import { IMAGE_ACCEPT } from '../lib/videoProject';
 
 const SOURCES = [
   { kind: 'video', label: 'Video', accept: 'video/*,.mkv', multiple: true, icon: 'M4 6h10v12H4zM14 10l6-3v10l-6-3z' },
@@ -90,57 +89,27 @@ function ClipdeskList({ clipdesk, disabled, onImport, onRefresh }) {
   );
 }
 
-function SessionImages({ disabled, onPick }) {
-  const [items, setItems] = useState(() => listHistory());
-  useEffect(() => subscribeHistory(setItems), []);
-
-  if (!items.length) {
-    return (
-      <p className="text-[11px] text-gray-400">
-        Cutouts and thumbnails you make in this tab show up here.
-      </p>
-    );
-  }
-  return (
-    <div className="grid grid-cols-3 gap-2 max-h-56 overflow-y-auto">
-      {items.map((item) => (
-        <button
-          key={item.id}
-          type="button"
-          disabled={disabled}
-          draggable
-          onDragStart={(e) => e.dataTransfer.setData(SESSION_IMAGE_TYPE, item.id)}
-          onClick={() => onPick(item)}
-          title={`Add ${item.label}`}
-          className="aspect-square rounded-lg border border-gray-200 dark:border-gray-700 bg-gray-950 overflow-hidden hover:border-violet-400 disabled:opacity-50"
-        >
-          <img src={item.dataUrl} alt={item.label} className="w-full h-full object-contain" />
-        </button>
-      ))}
-    </div>
-  );
-}
-
 function MediaPanel({
   adding,
   hasMusic,
+  imagesOnly,
   clipdesk,
   targetPage,
   imagesOnTop,
   onImagesOnTop,
   onAddFiles,
   onAddMusic,
+  onAddBlank,
   onImportClipdesk,
   onRefreshClipdesk,
-  onPickSessionImage,
 }) {
   const [dragging, setDragging] = useState(false);
-  const [library, setLibrary] = useState('clipdesk');
   const busy = adding || clipdesk.importing;
+  const sources = imagesOnly ? SOURCES.filter((source) => source.kind === 'image') : SOURCES;
 
   return (
-    <div className="space-y-3 pt-3">
-      {targetPage && (
+    <div className="space-y-4">
+      {targetPage && !imagesOnly && (
         <div>
           <p className="text-[11px] text-gray-500 dark:text-gray-400 mb-1">Place images</p>
           <div className="flex gap-1 rounded-lg bg-gray-100 dark:bg-gray-900/40 p-0.5">
@@ -190,7 +159,7 @@ function MediaPanel({
           {busy ? 'Adding media…' : 'Drop files here or choose'}
         </p>
         <div className="flex gap-2">
-          {SOURCES.map((source) => (
+          {sources.map((source) => (
             <SourceButton
               key={source.kind}
               source={source}
@@ -202,38 +171,26 @@ function MediaPanel({
         </div>
       </div>
 
-      <div>
-        <div className="flex gap-1 mb-2 rounded-lg bg-gray-100 dark:bg-gray-900/40 p-0.5">
-          {[
-            ['clipdesk', 'Clipdesk'],
-            ['images', 'Session images'],
-          ].map(([key, label]) => (
-            <button
-              key={key}
-              type="button"
-              aria-pressed={library === key}
-              onClick={() => setLibrary(key)}
-              className={`flex-1 rounded-md px-2 py-1 text-[11px] font-medium transition ${
-                library === key
-                  ? 'bg-white dark:bg-gray-700 text-gray-800 dark:text-gray-100 shadow-sm'
-                  : 'text-gray-500 dark:text-gray-400'
-              }`}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
-        {library === 'clipdesk' ? (
-          <ClipdeskList
-            clipdesk={clipdesk}
-            disabled={busy}
-            onImport={onImportClipdesk}
-            onRefresh={onRefreshClipdesk}
-          />
-        ) : (
-          <SessionImages disabled={busy} onPick={onPickSessionImage} />
-        )}
-      </div>
+      {!imagesOnly && (
+        <>
+          <button
+            type="button"
+            className="btn w-full border border-gray-200 dark:border-gray-700 text-xs hover:border-violet-400"
+            onClick={onAddBlank}
+          >
+            + Blank page
+          </button>
+          <div>
+            <p className="text-xs font-semibold text-gray-600 dark:text-gray-300 mb-1">Your Clipdesk downloads</p>
+            <ClipdeskList
+              clipdesk={clipdesk}
+              disabled={busy}
+              onImport={onImportClipdesk}
+              onRefresh={onRefreshClipdesk}
+            />
+          </div>
+        </>
+      )}
     </div>
   );
 }
