@@ -1,4 +1,4 @@
-import logo from '../images/leviatan-core-logo.jpg';
+import logo from '../images/keeom-logo.jpg';
 
 function TemplateCredit({ className = '' }) {
   return (

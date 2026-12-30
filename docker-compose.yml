@@ -4,7 +4,7 @@ services:
     image: keeaksha:latest
     container_name: keeaksha
     ports:
-      - "${PORT:-8787}:8787"
+      - "127.0.0.1:${PORT:-8787}:8787"
     environment:
       HOST: "0.0.0.0"
       PORT: "8787"

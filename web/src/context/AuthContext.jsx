@@ -1,40 +1,29 @@
-import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
-import {
-  clearToken,
-  fetchAuthConfig,
-  fetchSession,
-  getToken,
-  setToken,
-} from '../lib/leviatanAuth';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import { setProjectOwner } from '../lib/projects';
 
-const AuthContext = createContext({
-  loading: true,
-  user: null,
-  entitlements: null,
-  authConfig: { google: false, devLogin: false },
-  refresh: async () => {},
-  signOut: () => {},
-  acceptToken: () => {},
-});
+/**
+ * status: 'loading' | 'local' (no accounts) | 'signedOut' | 'signedIn' | 'error'
+ * The session is an HttpOnly cookie: the page only knows who is signed in.
+ */
+const AuthContext = createContext({ status: 'loading', user: null, accountUrl: '' });
 
 export function AuthProvider({ children }) {
-  const [loading, setLoading] = useState(true);
-  const [user, setUser] = useState(null);
-  const [entitlements, setEntitlements] = useState(null);
-  const [authConfig, setAuthConfig] = useState({ google: false, devLogin: false });
+  const [session, setSession] = useState({ status: 'loading', user: null, accountUrl: '' });
 
   const refresh = useCallback(async () => {
-    setLoading(true);
     try {
-      const [cfg, session] = await Promise.all([fetchAuthConfig(), getToken() ? fetchSession() : Promise.resolve(null)]);
-      setAuthConfig(cfg || { google: false, devLogin: false });
-      setUser(session?.user || null);
-      setEntitlements(session?.entitlements || null);
+      const res = await fetch('/api/me');
+      const data = await res.json();
+      if (res.status === 401) setSession({ status: 'signedOut', user: null, accountUrl: '' });
+      else if (!res.ok) throw new Error(data.error);
+      else if (data.local) setSession({ status: 'local', user: null, accountUrl: '' });
+      else {
+        // People who share a browser do not see each other's projects.
+        setProjectOwner(data.user.id);
+        setSession({ status: 'signedIn', user: data.user, accountUrl: data.accountUrl });
+      }
     } catch {
-      setUser(null);
-      setEntitlements(null);
-    } finally {
-      setLoading(false);
+      setSession({ status: 'error', user: null, accountUrl: '' });
     }
   }, []);
 
@@ -42,24 +31,15 @@ export function AuthProvider({ children }) {
     refresh();
   }, [refresh]);
 
-  const signOut = useCallback(() => {
-    clearToken();
-    setUser(null);
-    setEntitlements(null);
+  const signOut = useCallback(async () => {
+    const res = await fetch('/api/logout', { method: 'POST' }).catch(() => null);
+    if (!res?.ok) return false;
+    window.location.assign('/'); // a clean page, without the projects in memory
+    return true;
   }, []);
 
-  const acceptToken = useCallback(async (token) => {
-    setToken(token);
-    await refresh();
-  }, [refresh]);
-
-  return (
-    <AuthContext.Provider
-      value={{ loading, user, entitlements, authConfig, refresh, signOut, acceptToken }}
-    >
-      {children}
-    </AuthContext.Provider>
-  );
+  const value = useMemo(() => ({ ...session, refresh, signOut }), [session, refresh, signOut]);
+  return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 }
 
 export function useAuth() {

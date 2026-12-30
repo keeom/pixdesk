@@ -104,7 +104,7 @@ function MediaPanel({
   onRefreshClipdesk,
 }) {
   const [dragging, setDragging] = useState(false);
-  const busy = adding || clipdesk.importing;
+  const busy = adding || Boolean(clipdesk?.importing);
   const sources = imagesOnly ? SOURCES.filter((source) => source.kind === 'image') : SOURCES;
 
   return (
@@ -180,15 +180,17 @@ function MediaPanel({
           >
             + Blank page
           </button>
-          <div>
-            <p className="text-xs font-semibold text-gray-600 dark:text-gray-300 mb-1">Your Clipdesk downloads</p>
-            <ClipdeskList
-              clipdesk={clipdesk}
-              disabled={busy}
-              onImport={onImportClipdesk}
-              onRefresh={onRefreshClipdesk}
-            />
-          </div>
+          {clipdesk && (
+            <div>
+              <p className="text-xs font-semibold text-gray-600 dark:text-gray-300 mb-1">Your Clipdesk downloads</p>
+              <ClipdeskList
+                clipdesk={clipdesk}
+                disabled={busy}
+                onImport={onImportClipdesk}
+                onRefresh={onRefreshClipdesk}
+              />
+            </div>
+          )}
         </>
       )}
     </div>

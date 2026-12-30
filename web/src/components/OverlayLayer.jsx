@@ -1,8 +1,10 @@
-import React, { useRef } from 'react';
+import React, { useRef, useState } from 'react';
 import TextCanvas from './TextCanvas';
-import { clampOverlay, normalizeRotation, overlayHeight, scaleAroundCenter } from '../lib/videoProject';
+import { boxesTouch, groupBox, itemBox, moveBox, moveItems, scaleItems, snapBox } from '../lib/arrange';
+import { normalizeRotation, overlayHeight } from '../lib/videoProject';
 
-const NUDGE = {
+/** Arrow keys: how far they move what is selected. */
+export const NUDGE = {
   ArrowLeft: [-0.01, 0],
   ArrowRight: [0.01, 0],
   ArrowUp: [0, -0.01],
@@ -16,6 +18,10 @@ const CORNERS = [
   'bottom-0 right-0 cursor-nwse-resize',
 ];
 
+/** Screen pixels: how close things must be to line up, and to tell a drag from a click. */
+const SNAP_DISTANCE = 6;
+const DRAG_DISTANCE = 3;
+
 /** Resolution of text in the preview: that of the full-size video, within reason. */
 function textPixels(overlay) {
   return Math.min(2048, Math.max(64, Math.round(overlay.w * 1920)));
@@ -28,96 +34,180 @@ function snapRotation(degrees, shiftKey) {
   return Math.abs(degrees - straight) < 3 ? straight : degrees;
 }
 
-/** Images placed on top of a page. Positions are fractions of the canvas. */
-function OverlayLayer({ overlays, canvasRatio, selectedId, onSelect, onChange, onRemove, onEditText }) {
+const percent = (value) => `${value * 100}%`;
+
+/**
+ * Items placed on top of a page. Positions are fractions of the canvas.
+ * onSelect gets the ids of the new selection; onChange, the changed items.
+ */
+function OverlayLayer({ overlays, canvasRatio, selectedIds, onSelect, onChange, onRemove, onEditText, onMenu }) {
   const layerRef = useRef(null);
   const dragRef = useRef(null);
+  /** Lines that show what the dragged items are aligned with. */
+  const [guides, setGuides] = useState([]);
+  /** Rectangle being drawn to select what it touches. */
+  const [marquee, setMarquee] = useState(null);
 
-  function startDrag(e, overlay, mode) {
-    if (e.button !== 0) return;
+  const selection = overlays.filter((overlay) => selectedIds.includes(overlay.id));
+  const group = selection.length > 1 ? groupBox(selection, canvasRatio) : null;
+
+  function beginDrag(e, mode, items, extra) {
     e.stopPropagation();
-    onSelect(overlay.id);
     e.currentTarget.setPointerCapture(e.pointerId);
     const rect = layerRef.current.getBoundingClientRect();
+    const box = items.length ? groupBox(items, canvasRatio) : null;
     dragRef.current = {
       mode,
-      overlay,
+      items,
+      box,
       rect,
       startX: e.clientX,
       startY: e.clientY,
-      centerX: rect.left + (overlay.x + overlay.w / 2) * rect.width,
-      centerY: rect.top + (overlay.y + overlayHeight(overlay, canvasRatio) / 2) * rect.height,
+      centerX: box && rect.left + box.x[1] * rect.width,
+      centerY: box && rect.top + box.y[1] * rect.height,
+      moved: false,
+      ...extra,
     };
   }
 
-  function dragPatch(drag, e) {
-    const { overlay, rect, centerX, centerY } = drag;
-    if (drag.mode === 'move') {
-      return {
-        x: overlay.x + (e.clientX - drag.startX) / rect.width,
-        y: overlay.y + (e.clientY - drag.startY) / rect.height,
-      };
+  function pressItem(e, overlay) {
+    if (e.button !== 0) return;
+    const isSelected = selectedIds.includes(overlay.id);
+    if (e.shiftKey) {
+      e.stopPropagation();
+      onSelect(isSelected ? selectedIds.filter((id) => id !== overlay.id) : [...selectedIds, overlay.id]);
+      return;
     }
-    // Resize and rotate work around the centre, so they behave the same at any angle.
-    const from = [drag.startX - centerX, drag.startY - centerY];
-    const to = [e.clientX - centerX, e.clientY - centerY];
-    if (drag.mode === 'rotate') {
-      const turned = ((Math.atan2(to[1], to[0]) - Math.atan2(from[1], from[0])) * 180) / Math.PI;
-      return { rotation: normalizeRotation(snapRotation(overlay.rotation + turned, e.shiftKey)) };
+    if (!isSelected) onSelect([overlay.id]);
+    beginDrag(e, 'move', isSelected ? selection : [overlay], { id: overlay.id });
+  }
+
+  function pressBackground(e) {
+    if (e.button !== 0) return;
+    const kept = e.shiftKey ? selectedIds : [];
+    onSelect(kept);
+    beginDrag(e, 'marquee', [], { kept });
+  }
+
+  function pressHandle(e, mode) {
+    if (e.button === 0) beginDrag(e, mode, selection);
+  }
+
+  function drawMarquee(drag, e) {
+    const { rect } = drag;
+    const span = (a, b, from, size) => {
+      const [low, high] = [Math.min(a, b), Math.max(a, b)].map((v) => Math.min(1, Math.max(0, (v - from) / size)));
+      return [low, (low + high) / 2, high];
+    };
+    const box = {
+      x: span(drag.startX, e.clientX, rect.left, rect.width),
+      y: span(drag.startY, e.clientY, rect.top, rect.height),
+    };
+    setMarquee(box);
+    const touched = overlays.filter((o) => boxesTouch(box, itemBox(o, canvasRatio))).map((o) => o.id);
+    onSelect([...new Set([...drag.kept, ...touched])]);
+  }
+
+  function moveSelection(drag, e) {
+    const { rect, items } = drag;
+    let dx = (e.clientX - drag.startX) / rect.width;
+    let dy = (e.clientY - drag.startY) / rect.height;
+    let lines = [];
+    if (!e.metaKey && !e.ctrlKey) {
+      const others = overlays.filter((o) => !items.some((item) => item.id === o.id)).map((o) => itemBox(o, canvasRatio));
+      const snap = snapBox(moveBox(drag.box, dx, dy), others, SNAP_DISTANCE / rect.width, SNAP_DISTANCE / rect.height);
+      dx += snap.dx;
+      dy += snap.dy;
+      lines = snap.guides;
     }
-    return scaleAroundCenter(overlay, (overlay.w * Math.hypot(...to)) / Math.max(1, Math.hypot(...from)), canvasRatio);
+    setGuides(lines);
+    onChange(moveItems(items, dx, dy, canvasRatio));
   }
 
   function onMove(e) {
     const drag = dragRef.current;
     if (!drag) return;
-    onChange(drag.overlay.id, clampOverlay({ ...drag.overlay, ...dragPatch(drag, e) }, canvasRatio));
+    drag.moved ||= Math.hypot(e.clientX - drag.startX, e.clientY - drag.startY) >= DRAG_DISTANCE;
+    if (!drag.moved) return;
+    if (drag.mode === 'marquee') return drawMarquee(drag, e);
+    if (drag.mode === 'move') return moveSelection(drag, e);
+    // Resize and rotate work around the centre, so they behave the same at any angle.
+    const from = [drag.startX - drag.centerX, drag.startY - drag.centerY];
+    const to = [e.clientX - drag.centerX, e.clientY - drag.centerY];
+    if (drag.mode === 'rotate') {
+      const turned = ((Math.atan2(to[1], to[0]) - Math.atan2(from[1], from[0])) * 180) / Math.PI;
+      const [item] = drag.items;
+      onChange([{ ...item, rotation: normalizeRotation(snapRotation(item.rotation + turned, e.shiftKey)) }]);
+    } else {
+      onChange(scaleItems(drag.items, Math.hypot(...to) / Math.max(1, Math.hypot(...from)), canvasRatio));
+    }
   }
 
-  function endDrag() {
+  function endDrag(e) {
+    const drag = dragRef.current;
     dragRef.current = null;
+    setGuides([]);
+    setMarquee(null);
+    // A plain click on one of several selected items keeps only that one.
+    if (e?.type === 'pointerup' && drag?.mode === 'move' && !drag.moved && drag.items.length > 1) onSelect([drag.id]);
   }
+
+  const dragEvents = { onPointerMove: onMove, onPointerUp: endDrag, onPointerCancel: endDrag };
+  const corners = (testId) =>
+    CORNERS.map((corner) => (
+      <span
+        key={corner}
+        aria-hidden="true"
+        data-testid={testId}
+        className={`absolute w-3 h-3 bg-violet-500 border border-white touch-none pointer-events-auto ${corner}`}
+        onPointerDown={(e) => pressHandle(e, 'resize')}
+        {...dragEvents}
+      />
+    ));
 
   return (
-    <div ref={layerRef} className="absolute inset-0 pointer-events-none">
+    <div ref={layerRef} className="absolute inset-0">
+      <div data-testid="canvas-background" className="absolute inset-0 touch-none" onPointerDown={pressBackground} {...dragEvents} />
       {overlays.map((overlay) => {
-        const isSelected = overlay.id === selectedId;
+        const isSelected = selectedIds.includes(overlay.id);
         return (
           <div
             key={overlay.id}
             role="button"
             tabIndex={0}
+            aria-pressed={isSelected}
             aria-label={`${overlay.text ? 'Text' : 'Image'} ${overlay.name}`}
-            className={`absolute pointer-events-auto touch-none cursor-move outline-none ${
+            className={`absolute touch-none cursor-move outline-none ${
               isSelected ? 'ring-2 ring-violet-500' : 'hover:ring-1 hover:ring-violet-300 focus-visible:ring-2'
             }`}
             style={{
-              left: `${overlay.x * 100}%`,
-              top: `${overlay.y * 100}%`,
-              width: `${overlay.w * 100}%`,
+              left: percent(overlay.x),
+              top: percent(overlay.y),
+              width: percent(overlay.w),
               aspectRatio: `1 / ${overlay.ratio}`,
               transform: `rotate(${overlay.rotation}deg)`,
             }}
-            onPointerDown={(e) => startDrag(e, overlay, 'move')}
-            onPointerMove={onMove}
-            onPointerUp={endDrag}
-            onPointerCancel={endDrag}
+            onPointerDown={(e) => pressItem(e, overlay)}
+            {...dragEvents}
+            onContextMenu={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              endDrag();
+              onMenu(e, overlay);
+            }}
             onDoubleClick={() => overlay.text && onEditText(overlay.id)}
             onKeyDown={(e) => {
-              if (e.key === 'Enter' && overlay.text) {
+              const items = isSelected ? selection : [overlay];
+              if (e.key === 'Enter') {
                 e.preventDefault();
-                onSelect(overlay.id);
-                onEditText(overlay.id);
+                onSelect([overlay.id]);
+                if (overlay.text) onEditText(overlay.id);
               } else if (e.key === 'Delete' || e.key === 'Backspace') {
                 e.preventDefault();
-                onRemove(overlay.id);
+                onRemove(isSelected ? selectedIds : [overlay.id]);
               } else if (NUDGE[e.key]) {
                 e.preventDefault();
-                const [dx, dy] = NUDGE[e.key];
-                onChange(
-                  overlay.id,
-                  clampOverlay({ ...overlay, x: overlay.x + dx, y: overlay.y + dy }, canvasRatio),
-                );
+                onChange(moveItems(items, ...NUDGE[e.key], canvasRatio));
               }
             }}
           >
@@ -126,29 +216,65 @@ function OverlayLayer({ overlays, canvasRatio, selectedId, onSelect, onChange, o
             ) : (
               <img src={overlay.url} alt="" draggable={false} className="block w-full h-full select-none" />
             )}
-            {isSelected && (
+            {isSelected && !group && (
               <>
-                {CORNERS.map((corner) => (
-                  <span
-                    key={corner}
-                    aria-hidden="true"
-                    data-testid="overlay-resize"
-                    className={`absolute w-3 h-3 bg-violet-500 border border-white touch-none ${corner}`}
-                    onPointerDown={(e) => startDrag(e, overlay, 'resize')}
-                  />
-                ))}
+                {corners('overlay-resize')}
                 <span
                   aria-hidden="true"
                   data-testid="overlay-rotate"
                   title="Rotate (Shift = 15° steps)"
                   className="absolute top-0.5 left-1/2 -translate-x-1/2 w-5 h-5 rounded-full bg-violet-500 border border-white text-white text-xs leading-none grid place-items-center cursor-grab active:cursor-grabbing touch-none select-none"
-                  onPointerDown={(e) => startDrag(e, overlay, 'rotate')}
+                  onPointerDown={(e) => pressHandle(e, 'rotate')}
+                  {...dragEvents}
                 >
                   ↻
                 </span>
               </>
             )}
           </div>
+        );
+      })}
+      {group && !marquee && (
+        <div
+          data-testid="group-box"
+          className="absolute border border-dashed border-violet-500 pointer-events-none"
+          style={{
+            left: percent(group.x[0]),
+            top: percent(group.y[0]),
+            width: percent(group.x[2] - group.x[0]),
+            height: percent(group.y[2] - group.y[0]),
+          }}
+        >
+          {corners('group-resize')}
+        </div>
+      )}
+      {marquee && (
+        <div
+          data-testid="marquee"
+          className="absolute border border-violet-500 bg-violet-500/20 pointer-events-none"
+          style={{
+            left: percent(marquee.x[0]),
+            top: percent(marquee.y[0]),
+            width: percent(marquee.x[2] - marquee.x[0]),
+            height: percent(marquee.y[2] - marquee.y[0]),
+          }}
+        />
+      )}
+      {guides.map(({ axis, at, from, to }) => {
+        // Inside the canvas also when the line is its right or bottom edge.
+        const across = `min(${percent(at)}, calc(100% - 1px))`;
+        return (
+          <span
+            key={`${axis}${at.toFixed(3)}`}
+            aria-hidden="true"
+            data-testid="guide"
+            className="absolute z-10 bg-pink-500 shadow-[0_0_0_0.5px_white] pointer-events-none"
+            style={
+              axis === 'x'
+                ? { left: across, width: 1, top: percent(from), height: percent(to - from) }
+                : { top: across, height: 1, left: percent(from), width: percent(to - from) }
+            }
+          />
         );
       })}
     </div>

@@ -42,17 +42,37 @@ function resolveQuality(quality, aspect) {
   return { ...q, width, height };
 }
 
-function run(cmd, args, cwd) {
+/** Longest that one ffmpeg step may take. */
+const STEP_TIMEOUT_MS = 30 * 60 * 1000;
+
+/**
+ * Options before `-i` for files that people upload. ffmpeg guesses the format
+ * from the content, and some formats are lists that make it open other files or
+ * addresses. Only plain media is accepted.
+ */
+const UPLOADED = [
+  '-protocol_whitelist', 'file',
+  '-format_whitelist', 'mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,mpegts,flv,asf,mp3,aac,wav,flac,ogg,aiff',
+];
+
+/** `message` is for the person; what ffmpeg said goes in `cause`, for the log. */
+function run(cmd, args, cwd, message) {
   return new Promise((resolve, reject) => {
-    const child = spawn(cmd, args, { cwd, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(cmd, ['-nostdin', ...args], {
+      cwd,
+      stdio: ['ignore', 'ignore', 'pipe'],
+      timeout: STEP_TIMEOUT_MS,
+      killSignal: 'SIGKILL',
+    });
     let stderr = '';
     child.stderr.on('data', (chunk) => {
-      stderr += chunk.toString();
+      stderr = (stderr + chunk).slice(-4000);
     });
-    child.on('error', reject);
-    child.on('close', (code) => {
-      if (code === 0) resolve(stderr);
-      else reject(new Error(stderr.slice(-2000) || `ffmpeg exited ${code}`));
+    child.on('error', (err) => reject(new Error(message, { cause: err })));
+    child.on('close', (code, signal) => {
+      if (code === 0) resolve();
+      else if (signal) reject(new Error('The export took too long', { cause: new Error(signal) }));
+      else reject(new Error(message, { cause: new Error(stderr || `ffmpeg exited ${code}`) }));
     });
   });
 }
@@ -119,7 +139,7 @@ async function renderOverlayLayers({ overlays, index, duration, workDir, width, 
     try {
       image = await renderOverlay(overlay, width, height);
     } catch (err) {
-      throw new Error(`Could not place image on page ${index + 1}: ${err.message}`);
+      throw new Error(`Could not place image on page ${index + 1}`, { cause: err });
     }
     if (!image) continue;
     const last = groups[groups.length - 1];
@@ -152,25 +172,32 @@ function withOverlays(base, layers) {
   return `${chain};[base${layers.length}]format=yuv420p[v]`;
 }
 
+/** Color behind the image or video of a page. */
+function pageColor(page, index) {
+  if (page.color === undefined || page.color === null) return '#000000';
+  if (!/^#[0-9a-f]{6}$/i.test(page.color)) throw new Error(`Invalid color on page ${index + 1}`);
+  return page.color;
+}
+
 /** Still image or plain color → clip with silent audio, same stream layout as the video clips. */
 async function renderImageClip({ page, layers, index, duration, out, workDir, quality }) {
   const { width, height } = quality;
   const frame = path.join(workDir, `image-${String(index).padStart(3, '0')}.png`);
+  const background = pageColor(page, index);
   if (page.kind === 'color') {
-    if (!/^#[0-9a-f]{6}$/i.test(page.color || '')) throw new Error(`Invalid color on page ${index + 1}`);
-    await sharp({ create: { width, height, channels: 3, background: page.color } }).png().toFile(frame);
+    await sharp({ create: { width, height, channels: 3, background } }).png().toFile(frame);
     return renderStill({ frame, layers, duration, out, workDir, quality });
   }
   try {
     await sharp(page.path)
       .rotate() // honour EXIF orientation, like the browser preview
-      .flatten({ background: '#000' })
-      .resize(width, height, { fit: 'contain', background: '#000' })
       .toColourspace('srgb')
+      .flatten({ background })
+      .resize(width, height, { fit: page.fit === 'cover' ? 'cover' : 'contain', background })
       .png()
       .toFile(frame);
   } catch (err) {
-    throw new Error(`Could not read image on page ${index + 1}: ${err.message}`);
+    throw new Error(`Could not read image on page ${index + 1}`, { cause: err });
   }
   return renderStill({ frame, layers, duration, out, workDir, quality });
 }
@@ -205,6 +232,7 @@ async function renderStill({ frame, layers, duration, out, workDir, quality }) {
       out,
     ],
     workDir,
+    'Could not export an image page',
   );
 }
 
@@ -260,9 +288,21 @@ function ensureAspect(aspect) {
   return ASPECTS[aspect] ? aspect : '16:9';
 }
 
+/** Seconds of video that a project asks for, with the rules used to export it. */
+export function projectSeconds(pages) {
+  return pages.reduce((total, page) => total + pageTimes(page).duration, 0);
+}
+
+function pageTimes(page) {
+  const still = page.kind !== 'video';
+  const trimIn = still ? 0 : Math.max(0, Number(page.trimIn) || 0);
+  const trimOut = Math.max(trimIn + 0.1, Number(page.trimOut) || trimIn + 0.1);
+  return { trimIn, duration: still ? Math.min(IMAGE_MAX_DURATION, trimOut) : trimOut - trimIn };
+}
+
 /**
  * Build an MP4 from ordered page clips + optional background music.
- * pages: [{ path, kind: 'video' | 'image' | 'color', trimIn, trimOut, volume, overlays }]
+ * pages: [{ path, kind: 'video' | 'image' | 'color', color, fit: 'contain' | 'cover', trimIn, trimOut, volume, overlays }]
  * overlays: [{ path, x, y, w, rotation, start, end }] — see renderOverlay
  * music: { path, volume, trimIn } | null
  */
@@ -279,9 +319,7 @@ export async function exportVideoProject({ workDir, aspect, pages, music, qualit
   for (let i = 0; i < pages.length; i += 1) {
     const page = pages[i];
     const isImage = page.kind !== 'video';
-    const trimIn = isImage ? 0 : Math.max(0, Number(page.trimIn) || 0);
-    const trimOut = Math.max(trimIn + 0.1, Number(page.trimOut) || trimIn + 0.1);
-    const duration = isImage ? Math.min(IMAGE_MAX_DURATION, trimOut) : trimOut - trimIn;
+    const { trimIn, duration } = pageTimes(page);
     const volume = clampVolume(page.volume);
     const out = path.join(workDir, `clip-${String(i).padStart(3, '0')}.mp4`);
 
@@ -302,9 +340,18 @@ export async function exportVideoProject({ workDir, aspect, pages, music, qualit
 
     // Scale + pad to canvas, then put the overlay layers on top.
     // Generate silent audio if the source has none.
+    // Colored bars are painted in RGB, so they match the color of other pages.
+    const color = pageColor(page, i);
+    const colored = color !== '#000000';
     const fitFilter =
       `[0:v]scale=${width}:${height}:force_original_aspect_ratio=decrease,` +
-      `pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,format=yuv420p`;
+      (colored ? 'format=gbrp,' : '') +
+      `pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2${colored ? `:color=0x${color.slice(1)}` : ''},` +
+      (colored ? 'scale=out_color_matrix=bt709:out_range=tv,' : '') +
+      'setsar=1,fps=30,format=yuv420p';
+    const colorTags = colored
+      ? ['-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709']
+      : [];
     const videoFilter = withOverlays(fitFilter, layers);
     const overlayInputs = layers.flatMap((layer) => ['-i', layer.path]);
     const silentIndex = layers.length + 1;
@@ -317,6 +364,7 @@ export async function exportVideoProject({ workDir, aspect, pages, music, qualit
           '-y',
           '-ss', String(trimIn),
           '-t', String(duration),
+          ...UPLOADED,
           '-i', page.path,
           ...overlayInputs,
           '-filter_complex', filter,
@@ -325,14 +373,16 @@ export async function exportVideoProject({ workDir, aspect, pages, music, qualit
           '-c:v', 'libx264',
           '-preset', preset,
           '-crf', String(crf),
+          ...colorTags,
           '-c:a', 'aac',
           '-b:a', audioBitrate,
           '-movflags', '+faststart',
           out,
         ],
         workDir,
+        `Could not read the video on page ${i + 1}`,
       );
-    } catch (err) {
+    } catch {
       // Retry without relying on source audio (muted clips).
       const silentFilter = `${videoFilter};[${silentIndex}:a]aformat=sample_rates=44100:channel_layouts=stereo,volume=${volume}[a]`;
       await run(
@@ -341,6 +391,7 @@ export async function exportVideoProject({ workDir, aspect, pages, music, qualit
           '-y',
           '-ss', String(trimIn),
           '-t', String(duration),
+          ...UPLOADED,
           '-i', page.path,
           ...overlayInputs,
           '-f', 'lavfi',
@@ -353,6 +404,7 @@ export async function exportVideoProject({ workDir, aspect, pages, music, qualit
           '-c:v', 'libx264',
           '-preset', preset,
           '-crf', String(crf),
+          ...colorTags,
           '-c:a', 'aac',
           '-b:a', audioBitrate,
           '-shortest',
@@ -360,6 +412,7 @@ export async function exportVideoProject({ workDir, aspect, pages, music, qualit
           out,
         ],
         workDir,
+        `Could not read the video on page ${i + 1}`,
       );
     }
     clipPaths.push(out);
@@ -376,9 +429,10 @@ export async function exportVideoProject({ workDir, aspect, pages, music, qualit
     ffmpegPath,
     ['-y', '-f', 'concat', '-safe', '0', '-i', listFile, '-c', 'copy', concatOut],
     workDir,
+    'Could not join the pages',
   );
 
-  const finalName = `keeaksha-video-${randomUUID().slice(0, 8)}.mp4`;
+  const finalName = `keeframe-video-${randomUUID().slice(0, 8)}.mp4`;
   const finalPath = path.join(workDir, finalName);
 
   if (!music?.path) {
@@ -409,6 +463,7 @@ export async function exportVideoProject({ workDir, aspect, pages, music, qualit
     [
       '-y',
       '-i', concatOut,
+      ...UPLOADED,
       '-i', music.path,
       '-filter_complex', mixFilter,
       '-map', '0:v',
@@ -421,6 +476,7 @@ export async function exportVideoProject({ workDir, aspect, pages, music, qualit
       finalPath,
     ],
     workDir,
+    'Could not add the music',
   );
 
   return { name: finalName, path: finalPath };

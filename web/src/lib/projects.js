@@ -6,15 +6,24 @@ import { makeColorPage, totalDuration } from './videoProject';
  * `projects` holds one record per project; `files` holds the media, so that
  * saving an edit does not rewrite the videos and duplicates share them.
  */
-const DB_NAME = 'pixdesk';
 const DB_VERSION = 1;
 
+// The first name of the app: it stays, because people already have projects there.
+let dbName = 'pixdesk';
 let dbPromise = null;
+
+/** With accounts, each person has their own projects in the browser. */
+export function setProjectOwner(userId) {
+  const name = `keeaksha-${userId}`;
+  if (name === dbName) return;
+  dbName = name;
+  dbPromise = null;
+}
 
 function openDb() {
   if (!dbPromise) {
     dbPromise = new Promise((resolve, reject) => {
-      const request = indexedDB.open(DB_NAME, DB_VERSION);
+      const request = indexedDB.open(dbName, DB_VERSION);
       request.onupgradeneeded = () => {
         request.result.createObjectStore('projects', { keyPath: 'id' });
         request.result.createObjectStore('files');

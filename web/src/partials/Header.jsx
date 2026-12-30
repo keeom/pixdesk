@@ -2,7 +2,7 @@ import React from 'react';
 import { Link } from 'react-router-dom';
 import AccountMenu from '../components/AccountMenu';
 import ThemeToggle from '../components/ThemeToggle';
-import logo from '../images/leviatan-core-logo.jpg';
+import logo from '../images/keeom-logo.jpg';
 
 function Header() {
   return (
@@ -11,7 +11,7 @@ function Header() {
         <Link to="/" className="flex items-center gap-3">
           <img src={logo} alt="" className="w-7 h-7 rounded object-cover ring-1 ring-cyan-400/30" />
           <span className="leading-tight">
-            <span className="text-sm font-semibold text-gray-800 dark:text-gray-100 block">KeeAksha</span>
+            <span className="text-sm font-semibold text-gray-800 dark:text-gray-100 block">KeeFrame</span>
             <span className="text-[10px] text-cyan-500/90">Powered by KeeOm</span>
           </span>
         </Link>

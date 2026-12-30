@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "KeeAksha UI based on Mosaic Lite by Cruip — https://github.com/cruip/tailwind-dashboard-template",
+  "description": "KeeFrame UI based on Mosaic Lite by Cruip — https://github.com/cruip/tailwind-dashboard-template",
   "license": "GPL-3.0-or-later",
   "scripts": {
     "dev": "vite",
@@ -15,6 +15,7 @@
     "@radix-ui/react-popover": "^1.1.2",
     "@tailwindcss/forms": "^0.5.7",
     "clsx": "^2.1.1",
+    "fflate": "^0.8.4",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
     "react-router-dom": "^7.0.2",

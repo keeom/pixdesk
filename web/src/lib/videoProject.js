@@ -210,6 +210,27 @@ export function clampOverlay(overlay, canvasRatio) {
   };
 }
 
+/** Copy with its own id and object URL, so removing one does not break the other. */
+export function cloneOverlay(overlay) {
+  return {
+    ...overlay,
+    id: uid('overlay'),
+    url: overlay.file ? URL.createObjectURL(overlay.file) : overlay.url,
+  };
+}
+
+/** Copy of a page with its own ids and object URLs. Videos need a new poster. */
+export function clonePage(page) {
+  const url = page.file ? URL.createObjectURL(page.file) : null;
+  return {
+    ...page,
+    id: uid('page'),
+    url,
+    posterUrl: page.kind === 'image' ? url : null,
+    overlays: page.overlays.map(cloneOverlay),
+  };
+}
+
 /** Position and width after resizing to `width` without moving the centre. */
 export function scaleAroundCenter(overlay, width, canvasRatio) {
   const w = Math.min(OVERLAY_MAX_WIDTH, Math.max(OVERLAY_MIN_WIDTH, width));
@@ -339,6 +360,31 @@ export function isLightColor(color) {
 /** Images and plain colours have no length of their own: trimOut is how long they show. */
 export function isStill(page) {
   return page.kind !== 'video';
+}
+
+/** What is behind the image or video of a page, `#rrggbb`. */
+export function pageColor(page) {
+  return page.color || '#000000';
+}
+
+/** Changes that put an image behind the items of a page, or take it away. Free the old URLs after. */
+export async function imageBackground(file) {
+  const { url } = await loadImage(file);
+  return { kind: 'image', name: file.name, file, url, posterUrl: url, fit: 'cover' };
+}
+
+export function plainBackground(page) {
+  return { kind: 'color', name: 'Blank page', color: page.color || '#ffffff', file: null, url: null, posterUrl: null };
+}
+
+/** Second of the page at which most of its items are visible: the best one for a single picture. */
+export function fullestMoment(page) {
+  const pageDur = pageDuration(page);
+  const visible = (time) => page.overlays.filter((o) => overlayVisibleAt(o, time, pageDur)).length;
+  return page.overlays
+    .map((o) => overlayRange(o, pageDur).start)
+    .sort((a, b) => a - b)
+    .reduce((best, time) => (visible(time) > visible(best) ? time : best), 0);
 }
 
 export function makeColorPage(color) {
@@ -487,6 +533,23 @@ export function volumeAtLocalTime(keyframes, localTime, clipDuration, fallbackEn
     }
   }
   return fallbackEnvelope;
+}
+
+/** The music that is left when a video starts at `time` of the project (null if it already ended). */
+export function musicFrom(music, time) {
+  const offset = Number(music.offset) || 0;
+  const cut = time - offset;
+  if (cut <= 0) return { ...music, offset: -cut };
+  const clipDur = musicClipDuration(music);
+  if (clipDur - cut < 0.1) return null;
+  const level = volumeAtLocalTime(music.volumeKeyframes, cut, clipDur, 1);
+  const later = normalizeVolumeKeyframes(music.volumeKeyframes, clipDur, 1).filter((k) => k.t > cut);
+  return {
+    ...music,
+    offset: 0,
+    trimIn: (Number(music.trimIn) || 0) + cut,
+    volumeKeyframes: [{ id: uid('vk'), t: 0, volume: level }, ...later.map((k) => ({ ...k, t: k.t - cut }))],
+  };
 }
 
 /** Final music level = base volume × envelope. */

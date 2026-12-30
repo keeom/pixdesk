@@ -1,6 +1,6 @@
 import { elementUrl } from './elements';
 import { drawText, loadTextFont } from './textOverlay';
-import { overlayVisibleAt, pageDuration } from './videoProject';
+import { overlayVisibleAt, pageColor, pageDuration } from './videoProject';
 
 async function loadImage(url) {
   const img = new Image();
@@ -34,9 +34,10 @@ function grabVideoFrame(url, time) {
   });
 }
 
-function drawContained(ctx, source, sourceWidth, sourceHeight) {
+/** Centre the source: whole ('contain') or filling the canvas ('cover'). */
+function drawFitted(ctx, source, sourceWidth, sourceHeight, fit) {
   const { width, height } = ctx.canvas;
-  const scale = Math.min(width / sourceWidth, height / sourceHeight);
+  const scale = Math[fit === 'cover' ? 'max' : 'min'](width / sourceWidth, height / sourceHeight);
   const w = sourceWidth * scale;
   const h = sourceHeight * scale;
   ctx.drawImage(source, (width - w) / 2, (height - h) / 2, w, h);
@@ -57,28 +58,31 @@ async function overlaySource(overlay, pixelWidth) {
 /**
  * Draw a page as it looks at `localTime`, on a new canvas.
  * With `quick`, videos use their small poster instead of the exact frame.
+ * With `transparent`, the background color is left out.
  */
-export async function composeFrame({ page, width, height, localTime = 0, quick = false }) {
+export async function composeFrame({ page, width, height, localTime = 0, quick = false, transparent = false }) {
   const canvas = document.createElement('canvas');
   canvas.width = width;
   canvas.height = height;
   const ctx = canvas.getContext('2d');
   ctx.imageSmoothingQuality = 'high';
-  ctx.fillStyle = page.kind === 'color' ? page.color : '#000000';
-  ctx.fillRect(0, 0, width, height);
+  if (!transparent) {
+    ctx.fillStyle = pageColor(page);
+    ctx.fillRect(0, 0, width, height);
+  }
 
   if (page.kind === 'image') {
     const bitmap = await createImageBitmap(page.file, { imageOrientation: 'from-image' });
-    drawContained(ctx, bitmap, bitmap.width, bitmap.height);
+    drawFitted(ctx, bitmap, bitmap.width, bitmap.height, page.fit);
     bitmap.close();
   } else if (page.kind === 'video' && quick) {
     if (page.posterUrl) {
       const poster = await loadImage(page.posterUrl);
-      drawContained(ctx, poster, poster.naturalWidth, poster.naturalHeight);
+      drawFitted(ctx, poster, poster.naturalWidth, poster.naturalHeight);
     }
   } else if (page.kind === 'video') {
     const frame = await grabVideoFrame(page.url, page.trimIn + localTime);
-    drawContained(ctx, frame, frame.width, frame.height);
+    drawFitted(ctx, frame, frame.width, frame.height);
   }
 
   const pageDur = pageDuration(page);

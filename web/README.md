@@ -1,6 +1,6 @@
-# KeeAksha web UI
+# KeeFrame web UI
 
-React + Vite frontend for KeeAksha.
+React + Vite frontend for KeeFrame.
 
 Based on **Mosaic Lite** by Cruip: [https://github.com/cruip/tailwind-dashboard-template](https://github.com/cruip/tailwind-dashboard-template)
 

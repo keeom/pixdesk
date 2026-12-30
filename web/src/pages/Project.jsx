@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Link, Navigate, useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { useAuth } from '../context/AuthContext';
 import { createProject, getProjectRecord, hydrateProject, revokeProjectUrls } from '../lib/projects';
 import VideoEditor from './VideoEditor';
 
@@ -55,13 +56,14 @@ function Project() {
   return <VideoEditor key={project.id} project={project} />;
 }
 
-/** /video?from=clipdesk&name=… — the “Open in KeeAksha” link of Clipdesk. */
+/** /video?from=clipdesk&name=… — the “Open in KeeFrame” link of Clipdesk. */
 export function ClipdeskImport() {
   const navigate = useNavigate();
   const [params] = useSearchParams();
   const started = useRef(false);
   const [error, setError] = useState('');
-  const name = params.get('from') === 'clipdesk' ? params.get('name') : null;
+  const isLocal = useAuth().status === 'local'; // Clipdesk is on the person's computer
+  const name = isLocal && params.get('from') === 'clipdesk' ? params.get('name') : null;
 
   useEffect(() => {
     if (!name || started.current) return;

@@ -1,11 +1,15 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import ColorPicker from '../components/ColorPicker';
+import { useAuth } from '../context/AuthContext';
+import ContextMenu from '../components/ContextMenu';
 import ElementsPanel from '../components/ElementsPanel';
+import ExportPanel from '../components/ExportPanel';
 import MediaPanel from '../components/MediaPanel';
 import MusicPanel from '../components/MusicPanel';
 import OverlayControls from '../components/OverlayControls';
-import OverlayLayer from '../components/OverlayLayer';
+import OverlayLayer, { NUDGE } from '../components/OverlayLayer';
+import OverlayTracks from '../components/OverlayTracks';
+import PageBackground from '../components/PageBackground';
 import SecondsField from '../components/SecondsField';
 import TextCanvas from '../components/TextCanvas';
 import TextPanel, { TextEditor } from '../components/TextPanel';
@@ -15,13 +19,16 @@ import VolumeSlider from '../components/VolumeSlider';
 import {
   ASPECTS,
   EXPORT_QUALITIES,
-  IMAGE_ACCEPT,
   IMAGE_MAX_DURATION,
   OVERLAY_MIN_DURATION,
   PAGE_DRAG_TYPE,
   captureVideoFrame,
   clampOverlay,
+  cloneOverlay,
+  clonePage,
   formatTime,
+  fullestMoment,
+  imageBackground,
   isLightColor,
   isStill,
   makeColorPage,
@@ -34,13 +41,16 @@ import {
   mediaKind,
   defaultVolumeKeyframes,
   musicClipDuration,
+  musicFrom,
   musicGainAt,
   normalizeVolumeKeyframes,
   overlayRange,
   overlayVisibleAt,
   pageAtTime,
+  pageColor,
   pageDuration,
   pageStart,
+  plainBackground,
   scaleAroundCenter,
   textFontSize,
   textOverlayWidth,
@@ -51,11 +61,14 @@ import { ELEMENT_COLORS, ELEMENT_DRAG_TYPE, elementUrl, getElement, rasterizeEle
 import { loadTextFont, rasterizeText } from '../lib/textOverlay';
 import { removeImageBackground } from '../lib/backgroundRemoval';
 import { canvasToBlob, composeFrame } from '../lib/composeFrame';
-import { revokeProjectUrls } from '../lib/projects';
+import { moveItems } from '../lib/arrange';
+import { usePageThumbs } from '../lib/usePageThumbs';
+import { exportVideo } from '../lib/exportVideo';
+import { useHistory } from '../lib/useHistory';
 import { useProjectAutosave } from '../lib/useProjectAutosave';
 
 /** Timeline scale in pixels per second. */
-const DEFAULT_SCALE = 48;
+const DEFAULT_SCALE = 80;
 const MIN_SCALE = 0.5;
 const MAX_SCALE = 200;
 const TIMELINE_PAD = 40;
@@ -71,6 +84,23 @@ function formatTick(seconds) {
 }
 
 const MIN_PAGE_DUR = 0.1;
+
+/** Marks the system clipboard as "what was copied in the editor", so a later copy in another app wins. */
+const CLIP_TYPE = 'application/x-keeframe';
+const PASTE_OFFSET = 0.03;
+
+/**
+ * Last thing copied: { id, overlays, pageId } or { id, page }. Outside the
+ * component, so it can be pasted in another project.
+ */
+let copied = null;
+
+const MOD_KEY = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘' : 'Ctrl+';
+
+function isTextField(el) {
+  if (el?.isContentEditable || el?.tagName === 'TEXTAREA') return true;
+  return el?.tagName === 'INPUT' && !['range', 'color', 'checkbox', 'radio', 'button', 'file'].includes(el.type);
+}
 
 /** The only sidebar of the editor. One panel is open at a time. */
 const TOOLS = [
@@ -88,6 +118,7 @@ const SAVE_LABELS = { saved: 'Saved', saving: 'Saving…', error: 'Not saved' };
 function VideoEditor({ project }) {
   const navigate = useNavigate();
   const isThumbnail = project.type === 'thumbnail';
+  const isLocal = useAuth().status === 'local';
   const [name, setName] = useState(project.name);
   const [aspect, setAspect] = useState(project.aspect);
   const [pages, setPages] = useState(project.pages);
@@ -97,7 +128,10 @@ function VideoEditor({ project }) {
   const [tool, setTool] = useState(isThumbnail ? 'elements' : 'media');
   /** Progress text of the background removal, by overlay id. */
   const [cutouts, setCutouts] = useState({});
-  const [selectedOverlayId, setSelectedOverlayId] = useState(null);
+  const [selectedOverlayIds, setSelectedOverlayIds] = useState([]);
+  /** Whether the timeline shows a bar for each item of the page. */
+  const [showTracks, setShowTracks] = useState(true);
+  const [timelineView, setTimelineView] = useState(0);
   const [imagesOnTop, setImagesOnTop] = useState(false);
   const [elementColor, setElementColor] = useState(ELEMENT_COLORS[0]);
   /** Increases each time the text box should take the focus. */
@@ -110,7 +144,11 @@ function VideoEditor({ project }) {
   const [status, setStatus] = useState('');
   const [error, setError] = useState('');
   const [exportUrl, setExportUrl] = useState('');
-  const [exportMenuOpen, setExportMenuOpen] = useState(false);
+  const [exportOpen, setExportOpen] = useState(false);
+  /** 0…1 while exporting images; null when it is unknown. */
+  const [exportProgress, setExportProgress] = useState(null);
+  /** Open right-click menu: { x, y, on: 'page' | 'canvas' | 'overlay' }. It acts on the selection. */
+  const [menu, setMenu] = useState(null);
   const [previewZoom, setPreviewZoom] = useState(1);
   const [timelineScale, setTimelineScale] = useState(DEFAULT_SCALE);
   const [clipdesk, setClipdesk] = useState({
@@ -132,8 +170,7 @@ function VideoEditor({ project }) {
   const pageCountRef = useRef(0);
   const pagesRef = useRef(pages);
   pagesRef.current = pages;
-  const mediaRef = useRef(null);
-  mediaRef.current = { pages, music };
+  const history = useHistory({ aspect, pages, music }, restoreStep);
   const disposeTimer = useRef(0);
   const handledFocus = useRef(0);
 
@@ -144,13 +181,24 @@ function VideoEditor({ project }) {
   const canvasRatio = aspectMeta.width / aspectMeta.height;
   /** Page that receives images placed on top. */
   const targetPage = selected || active?.page || null;
-  const selectedOverlay = selected?.overlays.find((o) => o.id === selectedOverlayId) || null;
+  const selectedOverlays = selected?.overlays.filter((o) => selectedOverlayIds.includes(o.id)) || [];
+  /** The settings and some actions are for a single item. */
+  const selectedOverlay = selectedOverlays.length === 1 ? selectedOverlays[0] : null;
+  const thumbs = usePageThumbs(pages, aspect);
   const activeIsStill = Boolean(active?.page) && isStill(active.page);
   const zoom = Math.min(3, Math.max(0.5, previewZoom));
 
   function bumpZoom(delta) {
     setPreviewZoom((z) => Math.min(3, Math.max(0.5, Number((z + delta).toFixed(2)))));
   }
+
+  // The ruler and the tracks fill the visible width, also when the project is short.
+  useEffect(() => {
+    if (!timelineRef.current) return undefined; // thumbnails have no timeline
+    const observer = new ResizeObserver(([entry]) => setTimelineView(Math.floor(entry.contentRect.width)));
+    observer.observe(timelineRef.current);
+    return () => observer.disconnect();
+  }, []);
 
   /** Scale at which the whole project fits the visible timeline. */
   function fitScale() {
@@ -190,7 +238,7 @@ function VideoEditor({ project }) {
       window.removeEventListener('pointerup', onPageResizeUp);
       // Later, because React can mount again right away (StrictMode) and the
       // last save may still need the media.
-      disposeTimer.current = setTimeout(() => revokeProjectUrls(mediaRef.current), 10_000);
+      disposeTimer.current = setTimeout(history.dispose, 10_000);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -208,7 +256,7 @@ function VideoEditor({ project }) {
 
 
   useEffect(() => {
-    if (isThumbnail) return;
+    if (isThumbnail || !isLocal) return;
     refreshClipdesk();
     const params = new URLSearchParams(window.location.search);
     if (params.get('from') !== 'clipdesk') return;
@@ -232,6 +280,7 @@ function VideoEditor({ project }) {
     const flat = kfs.every((k) => Math.abs(Number(k.volume) - first) < 0.02);
     if (!flat) return;
     if (Math.abs(first - Number(music.volume)) > 0.05) return;
+    history.silently();
     patchMusic({
       volume: first,
       volumeKeyframes: defaultVolumeKeyframes(musicClipDuration(music), 1),
@@ -331,9 +380,7 @@ function VideoEditor({ project }) {
       const posterUrl = await captureVideoFrame(page.url, page.trimIn || 0.15);
       setPages((prev) =>
         prev.map((p) => {
-          if (p.id !== id) return p;
-          if (p.posterUrl && p.posterUrl !== posterUrl) URL.revokeObjectURL(p.posterUrl);
-          return { ...p, posterUrl };
+          return p.id === id ? { ...p, posterUrl } : p;
         }),
       );
     } catch {
@@ -417,7 +464,7 @@ function VideoEditor({ project }) {
       if (created.length) {
         setPages((prev) => [...prev, ...created]);
         setSelectedId(created[0].id);
-        setSelectedOverlayId(null);
+        setSelectedOverlayIds([]);
         setPlaying(false);
         setPlayhead(totalDuration(pagesRef.current) + 0.01);
         setStatus(`Added ${created.length} page${created.length === 1 ? '' : 's'}`);
@@ -432,20 +479,18 @@ function VideoEditor({ project }) {
   }
 
   /** Add images to a page and show it. `removeId` drops the page they came from. */
-  function placeOverlays(pageId, overlays, removeId = null) {
-    const removed = pagesRef.current.find((page) => page.id === removeId);
-    if (removed) revokePageUrls(removed);
+  function placeOverlays(pageId, overlays, removeId = null, select = 'last') {
     const next = pagesRef.current
       .filter((page) => page.id !== removeId)
       .map((page) => (page.id === pageId ? { ...page, overlays: [...page.overlays, ...overlays] } : page));
     setPages(next);
     setSelectedId(pageId);
-    setSelectedOverlayId(overlays[overlays.length - 1].id);
+    setSelectedOverlayIds(select === 'all' ? overlays.map((o) => o.id) : [overlays[overlays.length - 1].id]);
     if (active?.page?.id !== pageId || removeId) {
       setPlaying(false);
       setPlayhead(pageStart(next, pageId) + 0.01);
     }
-    setStatus(overlays.length === 1 ? `Added ${overlays[0].name} on top of the page` : `Added ${overlays.length} images on top of the page`);
+    setStatus(overlays.length === 1 ? `Added ${overlays[0].name} on top of the page` : `Added ${overlays.length} items on top of the page`);
   }
 
   /** `at` is the drop point as fractions of the canvas; without it the element is centred. */
@@ -500,7 +545,9 @@ function VideoEditor({ project }) {
 
   /** Fonts are fetched on first use; measure and draw again once the real one is there. */
   async function refreshTextFont(pageId, overlayId, text) {
-    if (await loadTextFont(text)) patchText(pageId, overlayId, {});
+    if (!(await loadTextFont(text))) return;
+    history.silently();
+    patchText(pageId, overlayId, {});
   }
 
   function recolorOverlay(pageId, overlay, color) {
@@ -532,18 +579,45 @@ function VideoEditor({ project }) {
     );
   }
 
-  function removeOverlay(pageId, overlayId) {
-    const target = pagesRef.current
-      .find((page) => page.id === pageId)
-      ?.overlays.find((o) => o.id === overlayId);
-    if (!target) return;
-    URL.revokeObjectURL(target.url);
+  function removeOverlays(pageId, ids) {
+    const targets = pagesRef.current.find((page) => page.id === pageId)?.overlays.filter((o) => ids.includes(o.id));
+    if (!targets?.length) return;
     setPages((prev) =>
       prev.map((page) =>
-        page.id === pageId ? { ...page, overlays: page.overlays.filter((o) => o.id !== overlayId) } : page,
+        page.id === pageId ? { ...page, overlays: page.overlays.filter((o) => !ids.includes(o.id)) } : page,
       ),
     );
-    setSelectedOverlayId(null);
+    setSelectedOverlayIds([]);
+    setStatus(targets.length === 1 ? `Deleted ${targets[0].name}` : `Deleted ${targets.length} items`);
+  }
+
+  /** Apply changes to several items: [{ id, …changes }]. */
+  function patchOverlays(pageId, patches) {
+    const byId = new Map(patches.map((patch) => [patch.id, patch]));
+    setPages((prev) =>
+      prev.map((page) =>
+        page.id === pageId
+          ? { ...page, overlays: page.overlays.map((o) => (byId.has(o.id) ? { ...o, ...byId.get(o.id) } : o)) }
+          : page,
+      ),
+    );
+  }
+
+  /** Select items of the selected page and, if it is not visible now, go to when `shown` appears. */
+  function selectItems(ids, shown) {
+    setSelectedOverlayIds(ids);
+    if (ids.length) setTool('edit');
+    if (!shown || !ids.includes(shown.id)) return;
+    const pageDur = pageDuration(selected);
+    if (active?.page?.id === selected.id && overlayVisibleAt(shown, active.localTime, pageDur)) return;
+    seekTo(pageStart(pages, selected.id) + overlayRange(shown, pageDur).start + 0.01);
+  }
+
+  /** Right click: act on the whole selection if the item is part of it. */
+  function openItemMenu(e, page, overlay) {
+    setSelectedId(page.id);
+    if (!selectedOverlays.includes(overlay)) setSelectedOverlayIds([overlay.id]);
+    openMenu(e, 'overlay');
   }
 
   /** Resize around the centre so the slider does not shift the image. */
@@ -568,6 +642,261 @@ function VideoEditor({ project }) {
       seekTo(pageOffset + next - 0.02);
     }
   }
+
+  function onCopy(e) {
+    // Copying text keeps working as usual.
+    if (isTextField(e.target) || window.getSelection()?.toString()) return;
+    const id = crypto.randomUUID();
+    const count = selectedOverlays.length;
+    if (count) copied = { id, overlays: selectedOverlays, pageId: selected.id };
+    else if (selected && !isThumbnail) copied = { id, page: selected };
+    else return;
+    e.preventDefault();
+    e.clipboardData.setData(CLIP_TYPE, id);
+    setError('');
+    if (count > 1) setStatus(`Copied ${count} items`);
+    else setStatus(count ? `Copied ${selectedOverlays[0].name}` : `Copied page ${pages.indexOf(selected) + 1}`);
+  }
+
+  /** Images from other apps, or something copied in the editor. */
+  function onPaste(e) {
+    const files = Array.from(e.clipboardData.files);
+    const types = e.clipboardData.types;
+    if (isTextField(e.target) && types.includes('text/plain')) return;
+    const isOwn = types.includes(CLIP_TYPE);
+    if (!isOwn && !files.length) return;
+    e.preventDefault();
+    if (adding || exporting) return;
+    // Copied in another tab: only the mark is there, not the content.
+    if (!isOwn) onAddFiles(files, targetPage?.id);
+    else if (copied?.id === e.clipboardData.getData(CLIP_TYPE)) pasteCopied();
+    else setError('That was copied in another tab. Copy it again here');
+  }
+
+  function pasteCopied() {
+    if (copied.page) {
+      if (isThumbnail) setError('A thumbnail has only one page');
+      else insertCopy(copied.page, targetPage?.id);
+    } else if (!targetPage) {
+      setError('Add a video, an image or a blank page first, then paste on it');
+    } else {
+      // The next paste goes next to this one instead of hiding it.
+      copied = { ...copied, ...placeCopies(copied.overlays, copied.pageId, targetPage.id) };
+    }
+  }
+
+  /** Paste from the menu: there is no paste event, so the browser may ask for permission. */
+  async function pasteFromMenu() {
+    if (adding || exporting) return;
+    try {
+      for (const item of await navigator.clipboard.read()) {
+        const type = item.types.find((t) => t.startsWith('image/'));
+        if (!type) continue;
+        // Copying in the editor replaces the clipboard, so an image there is newer.
+        const blob = await item.getType(type);
+        await onAddFiles([new File([blob], `image.${type.split('/')[1]}`, { type })], targetPage?.id);
+        return;
+      }
+    } catch {
+      // Not allowed, or nothing the browser can read: what was copied here still works.
+    }
+    if (copied) pasteCopied();
+    else setError(`There is no image to paste. You can also try ${MOD_KEY}V`);
+  }
+
+  function placeCopies(overlays, fromPageId, pageId) {
+    const moved =
+      fromPageId === pageId
+        ? moveItems(overlays, PASTE_OFFSET, PASTE_OFFSET, canvasRatio)
+        : overlays.map((o) => ({ ...o, start: 0, end: null })); // their times belong to the other page
+    const copies = moved.map((o) => clampOverlay(cloneOverlay(o), canvasRatio));
+    setError('');
+    placeOverlays(pageId, copies, null, 'all');
+    for (const copy of copies) if (copy.text) refreshTextFont(pageId, copy.id, copy.text);
+    return { overlays: copies, pageId };
+  }
+
+  /** Put a copy of a page after another one, or at the end. */
+  function insertCopy(page, afterId) {
+    const copy = clonePage(page);
+    const next = [...pagesRef.current];
+    const index = next.findIndex((p) => p.id === afterId);
+    next.splice(index < 0 ? next.length : index + 1, 0, copy);
+    setPages(next);
+    setSelectedId(copy.id);
+    setSelectedOverlayIds([]);
+    setPlaying(false);
+    setPlayhead(pageStart(next, copy.id) + 0.01);
+    setError('');
+    setStatus(`Added page ${next.indexOf(copy) + 1}`);
+    if (copy.kind === 'video') setTimeout(() => refreshPagePoster(copy.id));
+    for (const overlay of copy.overlays) {
+      if (overlay.text) refreshTextFont(copy.id, overlay.id, overlay.text);
+    }
+  }
+
+  function duplicateSelection() {
+    if (selectedOverlays.length) placeCopies(selectedOverlays, selected.id, selected.id);
+    else if (selected && !isThumbnail) insertCopy(selected, selected.id);
+  }
+
+  /** Show a step of the history, at the page where something changed. */
+  function restoreStep(target, previous) {
+    setPlaying(false);
+    setAspect(target.aspect);
+    setPages(target.pages);
+    setMusic(target.music);
+    setError('');
+    setExportUrl('');
+    for (const page of target.pages) {
+      if (page.kind === 'video' && !page.posterUrl) setTimeout(() => refreshPagePoster(page.id));
+    }
+    const changed = target.pages.findIndex((page, index) => page !== previous.pages[index]);
+    const removed = previous.pages.length > target.pages.length ? target.pages.length - 1 : -1;
+    const page = target.pages[changed < 0 ? removed : changed];
+    const shown = page || target.pages.find((p) => p.id === selectedId) || target.pages[0];
+    setSelectedId(shown?.id || null);
+    // Select what came back; otherwise keep what is still there.
+    const before = previous.pages.find((p) => p.id === shown?.id);
+    const back = before ? shown.overlays.filter((o) => !before.overlays.some((b) => b.id === o.id)) : [];
+    const kept = shown?.overlays.filter((o) => selectedOverlayIds.includes(o.id)) || [];
+    setSelectedOverlayIds((back.length ? back : kept).map((o) => o.id));
+    const current = pageAtTime(target.pages, playhead);
+    if (shown && current?.page.id !== shown.id) setPlayhead(pageStart(target.pages, shown.id) + 0.01);
+    else setPlayhead(Math.min(playhead, totalDuration(target.pages)));
+  }
+
+  function travel(direction) {
+    if (adding || exporting) return;
+    if (history[direction]()) setStatus(direction === 'undo' ? 'Undone' : 'Redone');
+  }
+
+  function onShortcut(e) {
+    if (e.defaultPrevented || e.altKey || exporting || isTextField(e.target)) return;
+    const key = e.key.toLowerCase();
+    if (e.metaKey || e.ctrlKey) {
+      if (key === 'z' || (key === 'y' && !e.shiftKey)) {
+        e.preventDefault();
+        travel(key === 'y' || e.shiftKey ? 'redo' : 'undo');
+        return;
+      }
+      if (e.shiftKey) return;
+      if (key === 'd') {
+        e.preventDefault(); // the browser would add a bookmark
+        if (!e.repeat) duplicateSelection();
+      } else if (key === 'a' && active?.page.overlays.length) {
+        e.preventDefault();
+        setSelectedId(active.page.id);
+        const visible = active.page.overlays.filter((o) => overlayVisibleAt(o, active.localTime, active.duration));
+        setSelectedOverlayIds(visible.map((o) => o.id));
+        setTool('edit');
+      }
+      return;
+    }
+    if (!selectedOverlays.length) return;
+    if (key === 'escape') {
+      setSelectedOverlayIds([]);
+    } else if (key === 'delete' || key === 'backspace') {
+      e.preventDefault();
+      removeOverlays(selected.id, selectedOverlayIds);
+    } else if (NUDGE[e.key] && e.target === document.body) {
+      e.preventDefault();
+      patchOverlays(selected.id, moveItems(selectedOverlays, ...NUDGE[e.key], canvasRatio));
+    }
+  }
+
+  async function setPageImage(id, file) {
+    if (mediaKind(file) !== 'image') {
+      setError('Use a PNG, JPG, WebP or AVIF image');
+      return;
+    }
+    setError('');
+    setAdding(true);
+    try {
+      const patch = await imageBackground(file);
+      if (!pagesRef.current.some((p) => p.id === id)) {
+        URL.revokeObjectURL(patch.url); // deleted in the meantime
+        return;
+      }
+      updatePage(id, patch);
+    } catch (err) {
+      setError(err.message || 'Could not read image');
+    } finally {
+      setAdding(false);
+    }
+  }
+
+  function removePageImage(page) {
+    updatePage(page.id, plainBackground(page));
+  }
+
+  function editBackground() {
+    setSelectedOverlayIds([]);
+    setTool('edit');
+  }
+
+  function openMenu(e, on) {
+    e.preventDefault();
+    setPlaying(false);
+    setMenu({ x: e.clientX, y: e.clientY, on });
+  }
+
+  function menuItems() {
+    const copy = { label: 'Copy', shortcut: `${MOD_KEY}C`, onSelect: () => document.execCommand('copy') };
+    const paste = { label: 'Paste', shortcut: `${MOD_KEY}V`, disabled: adding, onSelect: pasteFromMenu };
+    const duplicate = { label: 'Duplicate', shortcut: `${MOD_KEY}D`, onSelect: duplicateSelection };
+    const remove = {
+      label: 'Delete',
+      danger: true,
+      onSelect: () => removeOverlays(selected.id, selectedOverlayIds),
+    };
+    if (menu.on === 'overlay' && selectedOverlays.length > 1) return [copy, paste, duplicate, null, remove];
+    if (menu.on === 'overlay' && selectedOverlay) {
+      const index = selected.overlays.indexOf(selectedOverlay);
+      const reorder = (dir) => () => reorderOverlay(selected.id, selectedOverlay.id, dir);
+      return [
+        copy,
+        paste,
+        duplicate,
+        null,
+        { label: 'Bring forward', disabled: index === selected.overlays.length - 1, onSelect: reorder(1) },
+        { label: 'Send backward', disabled: index === 0, onSelect: reorder(-1) },
+        null,
+        remove,
+      ];
+    }
+    if (!selected) return [paste];
+    const background = { label: 'Change background', onSelect: editBackground };
+    if (isThumbnail) return [paste, null, background];
+    const index = pages.indexOf(selected);
+    return [
+      { ...copy, label: 'Copy page' },
+      paste,
+      { ...duplicate, label: 'Duplicate page' },
+      null,
+      { label: 'Move left', disabled: index === 0, onSelect: () => movePage(selected.id, -1) },
+      { label: 'Move right', disabled: index === pages.length - 1, onSelect: () => movePage(selected.id, 1) },
+      null,
+      background,
+      { label: 'Delete page', danger: true, onSelect: () => removePage(selected.id) },
+    ];
+  }
+
+  const clipboardRef = useRef(null);
+  clipboardRef.current = { onCopy, onPaste, onShortcut };
+  useEffect(() => {
+    const copy = (e) => clipboardRef.current.onCopy(e);
+    const paste = (e) => clipboardRef.current.onPaste(e);
+    document.addEventListener('copy', copy);
+    const shortcut = (e) => clipboardRef.current.onShortcut(e);
+    document.addEventListener('paste', paste);
+    document.addEventListener('keydown', shortcut);
+    return () => {
+      document.removeEventListener('copy', copy);
+      document.removeEventListener('paste', paste);
+      document.removeEventListener('keydown', shortcut);
+    };
+  }, []);
 
   /** Drop on the preview: images land on the visible page; other files are added as usual. */
   async function onCanvasDrop(e) {
@@ -601,16 +930,11 @@ function VideoEditor({ project }) {
     }
   }
 
-  function revokePageUrls(page) {
-    URL.revokeObjectURL(page.url);
-    if (page.posterUrl) URL.revokeObjectURL(page.posterUrl);
-  }
-
   function addBlankPage() {
     const page = makeColorPage('#ffffff');
     setPages((prev) => [...prev, page]);
     setSelectedId(page.id);
-    setSelectedOverlayId(null);
+    setSelectedOverlayIds([]);
     setPlaying(false);
     setPlayhead(duration + 0.01);
     setTool('edit');
@@ -636,7 +960,6 @@ function VideoEditor({ project }) {
   function replaceOverlayFile(pageId, overlayId, file, original) {
     const current = pagesRef.current.find((p) => p.id === pageId)?.overlays.find((o) => o.id === overlayId);
     if (!current) return; // removed in the meantime
-    URL.revokeObjectURL(current.url);
     updateOverlay(pageId, overlayId, { file, original, url: URL.createObjectURL(file) });
   }
 
@@ -724,7 +1047,6 @@ function VideoEditor({ project }) {
       return;
     }
     try {
-      if (music?.url) URL.revokeObjectURL(music.url);
       const next = await makeMusicFromFile(file);
       setMusic(next);
       setTool('music');
@@ -737,9 +1059,6 @@ function VideoEditor({ project }) {
   function removePage(id) {
     const index = pages.findIndex((p) => p.id === id);
     if (index < 0) return;
-    const target = pages[index];
-    revokePageUrls(target);
-    target.overlays.forEach((o) => URL.revokeObjectURL(o.url));
     const next = pages.filter((p) => p.id !== id);
     const neighbor = next[Math.min(index, next.length - 1)] || null;
     setPages(next);
@@ -770,26 +1089,31 @@ function VideoEditor({ project }) {
 
   /** The project name, without the characters that file systems reject. */
   function downloadName(extension) {
-    return `${name.replace(/[\\/:*?"<>|]+/g, ' ').trim() || 'keeaksha'}.${extension}`;
+    return `${name.replace(/[\\/:*?"<>|]+/g, ' ').trim() || 'keeframe'}.${extension}`;
   }
 
   function triggerDownload(url, filename) {
     const a = document.createElement('a');
     a.href = url;
-    a.download = filename || 'keeaksha-video.mp4';
+    a.download = filename || 'keeframe-video.mp4';
     a.rel = 'noopener';
     document.body.appendChild(a);
     a.click();
     a.remove();
   }
 
-  async function exportProject(qualityId = 'high') {
-    if (!pages.length) {
-      setError('Add at least one video or image');
-      return;
-    }
+  function exportAs({ type, pageIds, ...options }) {
+    const chosen = pagesRef.current.filter((page) => pageIds.includes(page.id));
+    if (!chosen.length || exporting) return;
+    if (type === 'mp4') exportProject(chosen, options.resolution);
+    else exportImages(chosen, type, options);
+  }
+
+  async function exportProject(chosen, qualityId) {
     const qualityMeta = EXPORT_QUALITIES.find((q) => q.id === qualityId) || EXPORT_QUALITIES[0];
-    setExportMenuOpen(false);
+    // With only some pages, the music starts where the first one does.
+    const track = music && musicFrom(music, pageStart(pages, chosen[0].id));
+    setExportProgress(null);
     setExporting(true);
     setError('');
     setStatus(`Exporting ${qualityMeta.label} (${qualityMeta.sizes[aspect]})…`);
@@ -799,10 +1123,11 @@ function VideoEditor({ project }) {
       const project = {
         aspect,
         quality: qualityId,
-        pages: pages.map((page, index) => ({
+        pages: chosen.map((page, index) => ({
           field: `page_${index}`,
           kind: page.kind,
-          color: page.color,
+          color: pageColor(page),
+          fit: page.fit,
           trimIn: page.trimIn,
           trimOut: page.trimOut,
           volume: page.volume,
@@ -815,23 +1140,23 @@ function VideoEditor({ project }) {
             ...overlayRange(overlay, pageDuration(page)),
           })),
         })),
-        music: music
+        music: track
           ? {
               field: 'music',
-              volume: music.volume,
-              trimIn: music.trimIn || 0,
-              trimOut: music.trimOut ?? music.duration,
-              offset: music.offset || 0,
+              volume: track.volume,
+              trimIn: track.trimIn || 0,
+              trimOut: track.trimOut ?? track.duration,
+              offset: track.offset || 0,
               volumeKeyframes: normalizeVolumeKeyframes(
-                music.volumeKeyframes,
-                musicClipDuration(music),
+                track.volumeKeyframes,
+                musicClipDuration(track),
                 1,
               ),
             }
           : null,
       };
       form.append('project', JSON.stringify(project));
-      for (const [index, page] of pages.entries()) {
+      for (const [index, page] of chosen.entries()) {
         if (page.file) form.append(`page_${index}`, page.file, page.name);
         for (const [n, overlay] of page.overlays.entries()) {
           const pixelWidth = overlay.w * aspectMeta.width;
@@ -841,11 +1166,9 @@ function VideoEditor({ project }) {
           form.append(`overlay_${index}_${n}`, file, file.name);
         }
       }
-      if (music) form.append('music', music.file, music.name);
+      if (track) form.append('music', music.file, music.name);
 
-      const res = await fetch('/api/video/export', { method: 'POST', body: form });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Export failed');
+      const data = await exportVideo(form, setStatus);
       setExportUrl(data.url);
       const filename = downloadName('mp4');
       setStatus(`Downloaded ${filename} · ${data.width}×${data.height}`);
@@ -858,21 +1181,39 @@ function VideoEditor({ project }) {
     }
   }
 
-  /** Save what the preview shows as a full-size image. */
-  async function exportImage(type) {
-    if (!active) return;
-    setExportMenuOpen(false);
+  /** One image, or a ZIP with one per page. The page in the preview is saved as it looks now. */
+  async function exportImages(chosen, type, { scale, quality, transparent }) {
+    const width = aspectMeta.width * scale;
+    const height = aspectMeta.height * scale;
+    const mime = type === 'png' ? 'image/png' : 'image/jpeg';
+    const current = active && { id: active.page.id, time: active.localTime };
     setPlaying(false);
+    setExportProgress(0);
     setExporting(true);
     setError('');
+    setStatus('');
     setExportUrl('');
     try {
-      const { width, height } = aspectMeta;
-      const canvas = await composeFrame({ page: active.page, width, height, localTime: active.localTime });
-      const extension = type === 'image/png' ? 'png' : 'jpg';
-      const blob = await canvasToBlob(canvas, type, 0.92);
+      const files = {};
+      let blob;
+      for (const [index, page] of chosen.entries()) {
+        if (chosen.length > 1) setStatus(`Image ${index + 1} of ${chosen.length}…`);
+        const localTime = page.id === current?.id ? current.time : fullestMoment(page);
+        const canvas = await composeFrame({ page, width, height, localTime, transparent: transparent && type === 'png' });
+        blob = await canvasToBlob(canvas, mime, quality);
+        if (chosen.length > 1) {
+          const number = String(pages.indexOf(page) + 1).padStart(String(pages.length).length, '0');
+          files[`${number}.${type}`] = new Uint8Array(await blob.arrayBuffer());
+        }
+        setExportProgress((index + 1) / chosen.length);
+      }
+      if (chosen.length > 1) {
+        const { zipSync } = await import('fflate');
+        // The images are already compressed.
+        blob = new Blob([zipSync(files, { level: 0 })], { type: 'application/zip' });
+      }
       const url = URL.createObjectURL(blob);
-      const filename = downloadName(extension);
+      const filename = downloadName(chosen.length > 1 ? 'zip' : type);
       triggerDownload(url, filename);
       setTimeout(() => URL.revokeObjectURL(url), 60_000);
       setStatus(`Downloaded ${filename} · ${width}×${height}`);
@@ -883,8 +1224,8 @@ function VideoEditor({ project }) {
     }
   }
 
-  const timelineSeconds = Math.max(duration, 10);
-  const timelineWidth = Math.floor(timelineSeconds * timelineScale) + TIMELINE_PAD;
+  const timelineWidth = Math.max(timelineView, Math.floor(duration * timelineScale) + TIMELINE_PAD);
+  const timelineSeconds = timelineWidth / timelineScale;
   const tickStep = TICK_STEPS.find((step) => step * timelineScale >= 44) || TICK_STEPS[TICK_STEPS.length - 1];
 
   const timelineBlock = (
@@ -909,12 +1250,12 @@ function VideoEditor({ project }) {
           ))}
         </div>
 
-        <div data-testid="page-track" className="relative h-14 mb-1.5 rounded-lg bg-gray-50 dark:bg-gray-900/40 border border-gray-200/80 dark:border-gray-700/80">
+        <div data-testid="page-track" className="relative h-20 mb-1.5 rounded-lg bg-gray-50 dark:bg-gray-900/40 border border-gray-200/80 dark:border-gray-700/80">
           {pages.reduce(
             (acc, page, index) => {
               const left = acc.offset;
               const width = pageDuration(page) * timelineScale;
-              const poster = page.posterUrl;
+              const thumb = thumbs[page.id];
               const roomy = width >= 56;
               const resizable = width >= 20;
               acc.nodes.push(
@@ -939,6 +1280,12 @@ function VideoEditor({ project }) {
                     e.preventDefault();
                     movePageTo(id, index);
                   }}
+                  onContextMenu={(e) => {
+                    setSelectedId(page.id);
+                    setSelectedOverlayIds([]);
+                    if (active?.page.id !== page.id) seekTo(left / timelineScale + 0.01);
+                    openMenu(e, 'page');
+                  }}
                   className={`absolute top-1 bottom-1 rounded-md overflow-hidden border group ${
                     selectedId === page.id
                       ? 'border-violet-500 ring-2 ring-violet-500/30'
@@ -948,21 +1295,18 @@ function VideoEditor({ project }) {
                     left,
                     // Exact width: a minimum would overlap the next page when zoomed out.
                     width: Math.max(2, width),
+                    // Repeated like a film strip, so long pages are not stretched.
                     backgroundColor: page.color || '#1f2937',
-                    backgroundImage: poster
-                      ? `linear-gradient(180deg, rgba(15,23,42,0.15), rgba(15,23,42,0.72)), url(${poster})`
-                      : page.kind === 'color'
-                        ? 'linear-gradient(180deg, rgba(15,23,42,0.1), rgba(15,23,42,0.6))'
-                        : 'linear-gradient(135deg, rgba(99,102,241,0.25), rgba(15,23,42,0.85))',
-                    backgroundSize: 'cover',
-                    backgroundPosition: 'center',
+                    backgroundImage: `linear-gradient(180deg, rgba(15,23,42,0.45), rgba(15,23,42,0) 55%)${thumb ? `, url(${thumb})` : ''}`,
+                    backgroundSize: '100% 100%, auto 100%',
+                    backgroundRepeat: 'no-repeat, repeat-x',
                   }}
                 >
                   <button
                     type="button"
                     onClick={() => {
                       setSelectedId(page.id);
-                      setSelectedOverlayId(null);
+                      setSelectedOverlayIds([]);
                       seekTo(left / timelineScale + 0.01);
                     }}
                     onDoubleClick={(e) => {
@@ -970,14 +1314,14 @@ function VideoEditor({ project }) {
                       e.stopPropagation();
                       removePage(page.id);
                     }}
-                    className={`absolute inset-0 text-left ${roomy ? 'px-2 py-1 pr-7 pl-2' : ''}`}
+                    className={`absolute inset-0 flex flex-col items-start text-left ${roomy ? 'px-2 py-1 pr-7 pl-2' : ''}`}
                     aria-label={`Select page ${index + 1}`}
                     title={`${page.name} — ${isStill(page) ? 'drag right edge to set duration' : 'drag edges to trim'} · drag to reorder · double-click to delete`}
                   >
                     {roomy && (
                       <>
-                        <span className="block text-[10px] text-white drop-shadow truncate">Page {index + 1}{page.kind === 'image' ? ' · Image' : ''}{page.overlays.length ? ` · +${page.overlays.length}` : ''}</span>
-                        <span className="block text-[10px] text-white/80 drop-shadow">{formatTime(pageDuration(page))}</span>
+                        <span className="block w-fit max-w-full rounded bg-black/60 px-1 text-[10px] text-white truncate">Page {index + 1}{page.kind === 'image' ? ' · Image' : ''}{page.overlays.length ? ` · +${page.overlays.length}` : ''}</span>
+                        <span className="block w-fit mt-0.5 rounded bg-black/60 px-1 text-[10px] text-white">{formatTime(pageDuration(page))}</span>
                       </>
                     )}
                   </button>
@@ -1023,7 +1367,23 @@ function VideoEditor({ project }) {
           ).nodes}
         </div>
 
-        <div className="relative h-12 rounded-lg bg-violet-500/10 border border-violet-400/40">
+        {showTracks && selected?.overlays.length > 0 && (
+          <OverlayTracks
+            key={selected.id}
+            page={selected}
+            left={pageStart(pages, selected.id) * timelineScale}
+            scale={timelineScale}
+            selectedIds={selectedOverlayIds}
+            onSelect={selectItems}
+            onRetime={(patches, time) => {
+              patchOverlays(selected.id, patches);
+              seekTo(pageStart(pages, selected.id) + time);
+            }}
+            onMenu={(e, overlay) => openItemMenu(e, selected, overlay)}
+          />
+        )}
+
+        <div className={`relative ${music ? 'h-12' : 'h-8'} rounded-lg bg-violet-500/10 border border-violet-400/40`}>
           {music ? (
             <div
               className="absolute top-0.5 bottom-0.5 rounded-md overflow-hidden border border-violet-300/50 bg-violet-600/40"
@@ -1059,7 +1419,10 @@ function VideoEditor({ project }) {
           className="absolute top-0 bottom-0 w-px bg-gray-900 dark:bg-white pointer-events-none z-10"
           style={{ left: playhead * timelineScale }}
         >
-          <div className="absolute top-0 left-1/2 -translate-x-1/2 px-1.5 py-0.5 rounded bg-gray-900 dark:bg-white text-[10px] text-white dark:text-gray-900 whitespace-nowrap">
+          <div
+            // Centred on the line, without going past the left edge.
+            style={{ transform: `translateX(max(-50%, ${-playhead * timelineScale}px))` }}
+            className="absolute top-0 left-0 px-1.5 py-0.5 rounded bg-gray-900 dark:bg-white text-[10px] text-white dark:text-gray-900 whitespace-nowrap">
             {active ? `Page ${active.index + 1}` : formatTime(playhead)}
           </div>
         </div>
@@ -1071,7 +1434,6 @@ function VideoEditor({ project }) {
   const tools = TOOLS.filter((item) => !(isThumbnail && item.videoOnly));
   const toolLabel = tools.find((item) => item.id === tool)?.label;
   const smallButton = 'btn-xs border border-gray-200 dark:border-gray-700';
-  const menuItem = 'w-full text-left rounded-lg px-3 py-2 hover:bg-violet-500/10 transition';
 
   /** Everything placed on the selected page, to pick one that is hidden or covered. */
   const layerList = selected?.overlays.length > 0 && (
@@ -1086,15 +1448,14 @@ function VideoEditor({ project }) {
             type="button"
             title={overlay.name}
             aria-label={`Select ${overlay.text ? 'text' : 'image'} ${overlay.name}`}
-            aria-pressed={overlay.id === selectedOverlayId}
-            onClick={() => {
-              setSelectedOverlayId(overlay.id);
-              const pageDur = pageDuration(selected);
-              const shown = active?.page?.id === selected.id && overlayVisibleAt(overlay, active.localTime, pageDur);
-              if (!shown) seekTo(pageStart(pages, selected.id) + overlayRange(overlay, pageDur).start + 0.01);
+            aria-pressed={selectedOverlayIds.includes(overlay.id)}
+            onClick={(e) => {
+              const others = selectedOverlayIds.filter((id) => id !== overlay.id);
+              if (!e.shiftKey && !e.metaKey && !e.ctrlKey) selectItems([overlay.id], overlay);
+              else selectItems(selectedOverlayIds.includes(overlay.id) ? others : [...others, overlay.id], overlay);
             }}
             className={`w-10 h-10 rounded-md bg-gray-500 overflow-hidden border-2 ${
-              overlay.id === selectedOverlayId ? 'border-violet-500' : 'border-transparent'
+              selectedOverlayIds.includes(overlay.id) ? 'border-violet-500' : 'border-transparent'
             }`}
           >
             {overlay.text ? (
@@ -1136,25 +1497,47 @@ function VideoEditor({ project }) {
         onSize={(w) => resizeOverlay(selected.id, selectedOverlay, w)}
         onRotate={(rotation) => updateOverlay(selected.id, selectedOverlay.id, { rotation })}
         onReorder={(dir) => reorderOverlay(selected.id, selectedOverlay.id, dir)}
-        onRemove={() => removeOverlay(selected.id, selectedOverlay.id)}
+        onRemove={() => removeOverlays(selected.id, [selectedOverlay.id])}
         onRemoveBackground={() => cutOutOverlay(selected.id, selectedOverlay)}
         onRestoreOriginal={() => replaceOverlayFile(selected.id, selectedOverlay.id, selectedOverlay.original, null)}
       />
     </>
   );
 
-  const pageSettings = selected && !selectedOverlay && (
+  const groupSettings = selectedOverlays.length > 1 && (
+    <div className="space-y-2" data-testid="group-settings">
+      <p className="text-xs font-semibold text-gray-600 dark:text-gray-300">{selectedOverlays.length} items selected</p>
+      <p className="text-[11px] text-gray-400">
+        Drag them to move them together, or a corner to resize them. Shift + click adds or removes one.
+      </p>
+      <div className="flex items-center justify-between">
+        <button type="button" className={smallButton} onClick={duplicateSelection}>
+          Duplicate
+        </button>
+        <button
+          type="button"
+          className="text-xs text-red-500"
+          onClick={() => removeOverlays(selected.id, selectedOverlayIds)}
+        >
+          Delete {selectedOverlays.length} items
+        </button>
+      </div>
+    </div>
+  );
+
+  const pageSettings = selected && !selectedOverlays.length && (
     <div className="space-y-3">
       <p className="text-xs font-semibold text-gray-600 dark:text-gray-300 truncate" title={selected.name}>
-        {isThumbnail ? 'Background' : `Page ${pageNumber} · ${selected.name}`}
+        {isThumbnail ? 'Page' : `Page ${pageNumber} · ${selected.name}`}
       </p>
-      {selected.kind === 'color' && (
-        <ColorPicker
-          label="Page color"
-          value={selected.color}
-          onChange={(color) => updatePage(selected.id, { color })}
-        />
-      )}
+      <PageBackground
+        page={selected}
+        disabled={adding}
+        onColor={(color) => updatePage(selected.id, { color })}
+        onFit={(fit) => updatePage(selected.id, { fit })}
+        onImage={(file) => setPageImage(selected.id, file)}
+        onRemoveImage={() => removePageImage(selected)}
+      />
       {isThumbnail ? (
         <p className="text-[11px] text-gray-400">Click something in the preview to edit it.</p>
       ) : (
@@ -1234,7 +1617,7 @@ function VideoEditor({ project }) {
         adding={adding}
         hasMusic={Boolean(music)}
         imagesOnly={isThumbnail}
-        clipdesk={clipdesk}
+        clipdesk={isLocal ? clipdesk : null}
         targetPage={pageNumber}
         imagesOnTop={imagesOnTop}
         onImagesOnTop={setImagesOnTop}
@@ -1255,10 +1638,7 @@ function VideoEditor({ project }) {
         disabled={adding}
         onAdd={onAddMusic}
         onChange={patchMusic}
-        onRemove={() => {
-          URL.revokeObjectURL(music.url);
-          setMusic(null);
-        }}
+        onRemove={() => setMusic(null)}
       />
     ),
     format: () => (
@@ -1282,17 +1662,18 @@ function VideoEditor({ project }) {
     ),
     edit: () => (
       <div className="space-y-4">
-        {selectedOverlay && (
+        {selectedOverlays.length > 0 && (
           <button
             type="button"
             className="text-xs text-violet-600 dark:text-violet-300"
-            onClick={() => setSelectedOverlayId(null)}
+            onClick={() => setSelectedOverlayIds([])}
           >
             ← {isThumbnail ? 'Background' : 'Page settings'}
           </button>
         )}
         {layerList}
         {overlaySettings}
+        {groupSettings}
         {pageSettings}
         {!selected && <p className="text-xs text-gray-400">Select a page or something in the preview to edit it.</p>}
       </div>
@@ -1326,52 +1707,62 @@ function VideoEditor({ project }) {
         >
           {SAVE_LABELS[autosave.state]}
         </span>
+        <div className="flex gap-1 shrink-0">
+          {[
+            ['undo', 'Undo', `${MOD_KEY}Z`, history.canUndo, 'M9 14 4 9l5-5M4 9h10a6 6 0 0 1 0 12h-3'],
+            ['redo', 'Redo', MOD_KEY === '⌘' ? '⇧⌘Z' : 'Ctrl+Y', history.canRedo, 'm15 14 5-5-5-5M20 9H10a6 6 0 0 0 0 12h3'],
+          ].map(([direction, label, shortcut, enabled, icon]) => (
+            <button
+              key={direction}
+              type="button"
+              aria-label={label}
+              title={`${label} (${shortcut})`}
+              disabled={!enabled || adding || exporting}
+              onClick={() => travel(direction)}
+              className="p-1.5 rounded-lg text-gray-600 dark:text-gray-300 enabled:hover:bg-gray-100 dark:enabled:hover:bg-gray-700/50 disabled:opacity-30"
+            >
+              <svg
+                viewBox="0 0 24 24"
+                className="w-4 h-4"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <path d={icon} />
+              </svg>
+            </button>
+          ))}
+        </div>
         <div className="ml-auto flex items-center gap-2 shrink-0">
           <ThemeToggle />
-          <div className="relative">
+          <div className="relative" data-export>
             <button
               type="button"
-              disabled={!pages.length || exporting}
-              aria-expanded={exportMenuOpen}
-              onClick={() => setExportMenuOpen((o) => !o)}
+              disabled={!pages.length}
+              aria-expanded={exportOpen}
+              onClick={() => setExportOpen((o) => !o)}
               className="btn-sm px-4 bg-violet-500 hover:bg-violet-600 text-white disabled:opacity-50"
             >
               {exporting ? 'Exporting…' : 'Export'}
             </button>
-            {exportMenuOpen && !exporting && (
-              <div className="absolute right-0 top-full mt-2 w-64 rounded-xl border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 shadow-lg p-2 space-y-1">
-                {!isThumbnail && (
-                  <>
-                    <p className="px-3 pt-1 text-[11px] text-gray-400">Video (MP4)</p>
-                    {EXPORT_QUALITIES.map((q) => (
-                      <button key={q.id} type="button" className={menuItem} onClick={() => exportProject(q.id)}>
-                        <span className="block text-sm font-medium text-gray-800 dark:text-gray-100">{q.label}</span>
-                        <span className="block text-[11px] text-gray-500">
-                          {q.sizes[aspect]} · {q.hint}
-                        </span>
-                      </button>
-                    ))}
-                  </>
-                )}
-                <p className="px-3 pt-1 text-[11px] text-gray-400">
-                  {isThumbnail ? `Image ${aspectMeta.width}×${aspectMeta.height}` : 'Image of the current moment'}
-                </p>
-                <div className="grid grid-cols-2 gap-1">
-                  {[
-                    ['PNG', 'image/png'],
-                    ['JPG', 'image/jpeg'],
-                  ].map(([label, type]) => (
-                    <button
-                      key={type}
-                      type="button"
-                      className={`${menuItem} text-sm font-medium text-gray-800 dark:text-gray-100`}
-                      onClick={() => exportImage(type)}
-                    >
-                      {label}
-                    </button>
-                  ))}
-                </div>
-              </div>
+            {exportOpen && pages.length > 0 && (
+              <ExportPanel
+                pages={pages}
+                currentId={active?.page.id || pages[0].id}
+                aspect={aspect}
+                size={aspectMeta}
+                isThumbnail={isThumbnail}
+                isLocal={isLocal}
+                exporting={exporting}
+                progress={exportProgress}
+                status={status}
+                error={error}
+                onExport={exportAs}
+                onClose={() => setExportOpen(false)}
+              />
             )}
           </div>
         </div>
@@ -1487,10 +1878,6 @@ function VideoEditor({ project }) {
                       aspectRatio: `${aspectMeta.width} / ${aspectMeta.height}`,
                       backgroundColor: active?.page?.color,
                     }}
-                    onPointerDown={() => {
-                      setSelectedOverlayId(null);
-                      if (active) setSelectedId(active.page.id);
-                    }}
                     onDragOver={(e) => {
                       e.preventDefault();
                       setCanvasDrop(true);
@@ -1499,6 +1886,11 @@ function VideoEditor({ project }) {
                       if (!e.currentTarget.contains(e.relatedTarget)) setCanvasDrop(false);
                     }}
                     onDrop={onCanvasDrop}
+                    onContextMenu={(e) => {
+                      setSelectedOverlayIds([]);
+                      if (active) setSelectedId(active.page.id);
+                      openMenu(e, 'canvas');
+                    }}
                   >
                     <video
                       ref={videoRef}
@@ -1511,23 +1903,28 @@ function VideoEditor({ project }) {
                         src={active.page.url}
                         alt={active.page.name}
                         draggable={false}
-                        className="absolute inset-0 w-full h-full object-contain"
+                        className={`absolute inset-0 w-full h-full ${active.page.fit === 'cover' ? 'object-cover' : 'object-contain'}`}
                       />
                     )}
                     {active && (
                       <OverlayLayer
                         overlays={active.page.overlays.filter((o) => overlayVisibleAt(o, active.localTime, active.duration))}
                         canvasRatio={canvasRatio}
-                        selectedId={selectedOverlayId}
-                        onSelect={(id) => {
-                          setPlaying(false);
+                        selectedIds={selectedOverlayIds}
+                        onSelect={(ids) => {
                           setSelectedId(active.page.id);
-                          setSelectedOverlayId(id);
+                          setSelectedOverlayIds(ids);
+                          if (!ids.length) return;
+                          setPlaying(false);
                           setTool('edit');
                         }}
                         onEditText={editText}
-                        onChange={(id, patch) => updateOverlay(active.page.id, id, patch)}
-                        onRemove={(id) => removeOverlay(active.page.id, id)}
+                        onChange={(items) =>
+                          // Only the position: something else may have changed during the drag.
+                          patchOverlays(active.page.id, items.map(({ id, x, y, w, rotation }) => ({ id, x, y, w, rotation })))
+                        }
+                        onRemove={(ids) => removeOverlays(active.page.id, ids)}
+                        onMenu={(e, overlay) => openItemMenu(e, active.page, overlay)}
                       />
                     )}
                     {!pages.length && (
@@ -1558,10 +1955,20 @@ function VideoEditor({ project }) {
                     {formatTime(playhead)} / {formatTime(duration)}
                   </span>
                   <span className="hidden xl:block text-[11px] text-gray-400 truncate">
-                    Drag pages to reorder · drag edges to trim · drop images on the preview
+                    Drag pages to reorder · drag edges to trim · drop or paste images on the preview
                   </span>
                 </div>
                 <div className="flex items-center gap-1">
+                  {selected?.overlays.length > 0 && (
+                    <button
+                      type="button"
+                      className={`${smallButton} mr-2`}
+                      aria-pressed={showTracks}
+                      onClick={() => setShowTracks((shown) => !shown)}
+                    >
+                      {showTracks ? 'Hide' : 'Show'} items ({selected.overlays.length})
+                    </button>
+                  )}
                   <button
                     type="button"
                     className={smallButton}
@@ -1593,6 +2000,16 @@ function VideoEditor({ project }) {
           )}
         </main>
       </div>
+      {menu && (
+        <ContextMenu
+          key={`${menu.x},${menu.y},${menu.on}`}
+          x={menu.x}
+          y={menu.y}
+          label={menu.on === 'overlay' ? 'Item' : 'Page'}
+          items={menuItems()}
+          onClose={() => setMenu(null)}
+        />
+      )}
     </div>
   );
 }
