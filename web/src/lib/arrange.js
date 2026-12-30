@@ -37,6 +37,16 @@ export function boxesTouch(a, b) {
   return ['x', 'y'].every((axis) => a[axis][0] <= b[axis][2] && a[axis][2] >= b[axis][0]);
 }
 
+/** Whether `outer` has all of `inner` inside. */
+export function boxContains(outer, inner) {
+  return ['x', 'y'].every((axis) => outer[axis][0] <= inner[axis][0] && outer[axis][2] >= inner[axis][2]);
+}
+
+/** Whether an item covers practically the whole page, like a background. */
+export function coversPage(overlay, canvasRatio) {
+  return boxContains(itemBox(overlay, canvasRatio), { x: [0.05, 0.5, 0.95], y: [0.05, 0.5, 0.95] });
+}
+
 /** Move items together. Their common centre stays inside the canvas, so they can always be grabbed. */
 export function moveItems(overlays, dx, dy, canvasRatio) {
   const box = groupBox(overlays, canvasRatio);

@@ -26,8 +26,8 @@ Please keep this attribution when you fork or redistribute KeeFrame.
 - **Video**: page timeline with clips, images and blank pages, trimming, music layer, and MP4 export
 - **Thumbnail**: the same editor for a single image, exported as PNG or JPG
 - **Copy and paste**: paste images from other apps (Ctrl/Cmd+V); copy or duplicate (Ctrl/Cmd+D) images, text, elements and whole pages, also from the right-click menu
-- **Select several items**: draw a rectangle on the page, Shift+click or Ctrl/Cmd+A, then move, resize, copy or delete them together
-- **Timeline**: pages with a preview, and a bar for each item to change when it shows
+- **Select several items**: draw a rectangle on or around the page, Shift+click or Ctrl/Cmd+A, then move, resize, copy or delete them together
+- **Timeline**: pages with a preview, and a bar for each item to change when it shows. Items that follow one another share a row
 - **Undo and redo** (Ctrl/Cmd+Z, Ctrl/Cmd+Shift+Z): the last 100 steps, until the project is closed
 - **Guides**: moving something lines it up with the page and the other items. Hold Ctrl/Cmd to move freely
 - **Page background**: a color or an image, filling the page or shown whole

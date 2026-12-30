@@ -167,6 +167,7 @@ function VideoEditor({ project }) {
   const clipdeskImportRef = useRef('');
   const pageResizeRef = useRef(null);
   const timelineRef = useRef(null);
+  const layerRef = useRef(null);
   const pageCountRef = useRef(0);
   const pagesRef = useRef(pages);
   pagesRef.current = pages;
@@ -1372,6 +1373,7 @@ function VideoEditor({ project }) {
             key={selected.id}
             page={selected}
             left={pageStart(pages, selected.id) * timelineScale}
+            playheadTime={active?.page.id === selected.id ? active.localTime : null}
             scale={timelineScale}
             selectedIds={selectedOverlayIds}
             onSelect={selectItems}
@@ -1868,7 +1870,12 @@ function VideoEditor({ project }) {
                   bumpZoom(e.deltaY < 0 ? 0.08 : -0.08);
                 }}
               >
-                <div className="w-max min-w-full min-h-full grid place-items-center p-2">
+                <div
+                  data-testid="stage"
+                  className="w-max min-w-full min-h-full grid place-items-center p-2 select-none"
+                  // The space around the page also starts a selection.
+                  onPointerDown={(e) => e.target === e.currentTarget && layerRef.current?.startMarquee(e)}
+                >
                   <div
                     data-testid="canvas"
                     className={`relative bg-black overflow-hidden shadow-lg ${canvasDrop ? 'ring-2 ring-violet-500' : ''}`}
@@ -1908,6 +1915,7 @@ function VideoEditor({ project }) {
                     )}
                     {active && (
                       <OverlayLayer
+                        ref={layerRef}
                         overlays={active.page.overlays.filter((o) => overlayVisibleAt(o, active.localTime, active.duration))}
                         canvasRatio={canvasRatio}
                         selectedIds={selectedOverlayIds}

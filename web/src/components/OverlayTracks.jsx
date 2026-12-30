@@ -1,9 +1,29 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import TextCanvas from './TextCanvas';
 import { OVERLAY_MIN_DURATION, overlayRange, pageDuration } from '../lib/videoProject';
 
 const ROW = 26;
 const DRAG_DISTANCE = 3;
+/** Screen pixels at which a bar sticks to the start or end of another. */
+const SNAP_DISTANCE = 6;
+
+/**
+ * Row of each item, by id. The top item goes first; the ones that are never
+ * visible at the same time share a row.
+ */
+function packRows(overlays, pageDur) {
+  const rows = [];
+  const byId = new Map();
+  for (const overlay of [...overlays].reverse()) {
+    const { start, end } = overlayRange(overlay, pageDur);
+    const free = (row) => row.every((other) => start >= other.end - 0.005 || end <= other.start + 0.005);
+    let index = rows.findIndex(free);
+    if (index < 0) index = rows.push([]) - 1;
+    rows[index].push({ start, end });
+    byId.set(overlay.id, index);
+  }
+  return byId;
+}
 
 /** New times of an item after dragging its bar by `delta` seconds. end = null: until the page ends. */
 function retimed({ start, end }, mode, delta, pageDur) {
@@ -14,19 +34,23 @@ function retimed({ start, end }, mode, delta, pageDur) {
   return { start: next.start, end: next.end >= pageDur - 0.005 ? null : next.end };
 }
 
-/** One bar per item of the page, the top one first: when it shows, and a place to select it. */
-function OverlayTracks({ page, left, scale, selectedIds, onSelect, onRetime, onMenu }) {
+/** One bar per item of the page: when it shows, and a place to select it. */
+function OverlayTracks({ page, left, scale, playheadTime, selectedIds, onSelect, onRetime, onMenu }) {
   const listRef = useRef(null);
   const dragRef = useRef(null);
   const pageDur = pageDuration(page);
-  const rows = [...page.overlays].reverse();
+  const packed = useMemo(() => packRows(page.overlays, pageDur), [page.overlays, pageDur]);
+  /** Rows at the start of a drag: they stay until it ends, so bars do not jump under the cursor. */
+  const [heldRows, setHeldRows] = useState(null);
+  const rowOf = (id) => heldRows?.get(id) ?? packed.get(id);
+  const rowCount = Math.max(...page.overlays.map((o) => rowOf(o.id))) + 1;
   const lastId = selectedIds[selectedIds.length - 1];
 
   // Show the row of what gets selected on the canvas.
   useEffect(() => {
-    const index = rows.findIndex((overlay) => overlay.id === lastId);
+    const index = packed.get(lastId);
     const list = listRef.current;
-    if (index < 0 || dragRef.current) return;
+    if (index === undefined || dragRef.current) return;
     if (index * ROW < list.scrollTop) list.scrollTop = index * ROW;
     else if ((index + 1) * ROW > list.scrollTop + list.clientHeight) list.scrollTop = (index + 1) * ROW - list.clientHeight;
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -44,15 +68,27 @@ function OverlayTracks({ page, left, scale, selectedIds, onSelect, onRetime, onM
     if (!isSelected) onSelect(ids, overlay);
     e.currentTarget.setPointerCapture(e.pointerId);
     const items = page.overlays.filter((o) => ids.includes(o.id)).map((o) => ({ id: o.id, ...overlayRange(o, pageDur) }));
-    dragRef.current = { mode, items, id: overlay.id, startX: e.clientX, moved: false };
+    const others = page.overlays.filter((o) => !ids.includes(o.id)).flatMap((o) => Object.values(overlayRange(o, pageDur)));
+    const stops = [0, pageDur, ...others, ...(playheadTime === null ? [] : [playheadTime])];
+    dragRef.current = { mode, items, stops, id: overlay.id, startX: e.clientX, moved: false };
   }
 
   function onMove(e) {
     const drag = dragRef.current;
     if (!drag) return;
-    drag.moved ||= Math.abs(e.clientX - drag.startX) >= DRAG_DISTANCE;
-    if (!drag.moved) return;
+    if (!drag.moved) {
+      if (Math.abs(e.clientX - drag.startX) < DRAG_DISTANCE) return;
+      drag.moved = true;
+      setHeldRows(packed);
+    }
     let delta = (e.clientX - drag.startX) / scale;
+    if (!e.metaKey && !e.ctrlKey) {
+      const grabbed = drag.items.find((item) => item.id === drag.id);
+      const edges = drag.mode === 'move' ? [grabbed.start, grabbed.end] : [grabbed[drag.mode]];
+      const gaps = edges.flatMap((edge) => drag.stops.map((stop) => stop - edge - delta));
+      const gap = gaps.reduce((best, value) => (Math.abs(value) < Math.abs(best) ? value : best));
+      if (Math.abs(gap) * scale <= SNAP_DISTANCE) delta += gap;
+    }
     if (drag.mode === 'move') {
       // The items stop together, so they keep their distance.
       delta = Math.max(-Math.min(...drag.items.map((item) => item.start)), delta);
@@ -66,6 +102,7 @@ function OverlayTracks({ page, left, scale, selectedIds, onSelect, onRetime, onM
   function endDrag(e, overlay) {
     const drag = dragRef.current;
     dragRef.current = null;
+    setHeldRows(null);
     // A plain click on one of several selected items keeps only that one.
     if (e.type === 'pointerup' && drag && !drag.moved && selectedIds.length > 1) onSelect([overlay.id], overlay);
   }
@@ -76,8 +113,8 @@ function OverlayTracks({ page, left, scale, selectedIds, onSelect, onRetime, onM
       data-testid="overlay-tracks"
       className="mb-1.5 overflow-y-auto overflow-x-hidden max-h-[min(8.125rem,20vh)]"
     >
-      <div className="relative" style={{ height: rows.length * ROW }}>
-        {rows.map((overlay, row) => {
+      <div className="relative" style={{ height: rowCount * ROW }}>
+        {[...page.overlays].reverse().map((overlay) => {
           const { start, end } = overlayRange(overlay, pageDur);
           const isSelected = selectedIds.includes(overlay.id);
           const handlers = (mode) => ({
@@ -95,7 +132,7 @@ function OverlayTracks({ page, left, scale, selectedIds, onSelect, onRetime, onM
                   : 'border-gray-300 dark:border-gray-600 bg-gray-100 dark:bg-gray-700/60 hover:border-violet-400'
               }`}
               style={{
-                top: row * ROW + 1,
+                top: rowOf(overlay.id) * ROW + 1,
                 height: ROW - 4,
                 left: left + start * scale,
                 width: Math.max(6, (end - start) * scale),
@@ -103,6 +140,7 @@ function OverlayTracks({ page, left, scale, selectedIds, onSelect, onRetime, onM
               onContextMenu={(e) => {
                 e.stopPropagation();
                 dragRef.current = null;
+                setHeldRows(null);
                 onMenu(e, overlay);
               }}
             >

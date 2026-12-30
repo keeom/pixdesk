@@ -1,6 +1,16 @@
-import React, { useRef, useState } from 'react';
+import React, { useImperativeHandle, useRef, useState } from 'react';
 import TextCanvas from './TextCanvas';
-import { boxesTouch, groupBox, itemBox, moveBox, moveItems, scaleItems, snapBox } from '../lib/arrange';
+import {
+  boxContains,
+  boxesTouch,
+  coversPage,
+  groupBox,
+  itemBox,
+  moveBox,
+  moveItems,
+  scaleItems,
+  snapBox,
+} from '../lib/arrange';
 import { normalizeRotation, overlayHeight } from '../lib/videoProject';
 
 /** Arrow keys: how far they move what is selected. */
@@ -39,9 +49,11 @@ const percent = (value) => `${value * 100}%`;
 /**
  * Items placed on top of a page. Positions are fractions of the canvas.
  * onSelect gets the ids of the new selection; onChange, the changed items.
+ * ref.startMarquee(event) starts selecting from outside the canvas.
  */
-function OverlayLayer({ overlays, canvasRatio, selectedIds, onSelect, onChange, onRemove, onEditText, onMenu }) {
+function OverlayLayer({ ref, overlays, canvasRatio, selectedIds, onSelect, onChange, onRemove, onEditText, onMenu }) {
   const layerRef = useRef(null);
+  const backgroundRef = useRef(null);
   const dragRef = useRef(null);
   /** Lines that show what the dragged items are aligned with. */
   const [guides, setGuides] = useState([]);
@@ -51,9 +63,9 @@ function OverlayLayer({ overlays, canvasRatio, selectedIds, onSelect, onChange, 
   const selection = overlays.filter((overlay) => selectedIds.includes(overlay.id));
   const group = selection.length > 1 ? groupBox(selection, canvasRatio) : null;
 
-  function beginDrag(e, mode, items, extra) {
+  function beginDrag(e, mode, items, extra, target = e.currentTarget) {
     e.stopPropagation();
-    e.currentTarget.setPointerCapture(e.pointerId);
+    target.setPointerCapture(e.pointerId);
     const rect = layerRef.current.getBoundingClientRect();
     const box = items.length ? groupBox(items, canvasRatio) : null;
     dragRef.current = {
@@ -74,8 +86,13 @@ function OverlayLayer({ overlays, canvasRatio, selectedIds, onSelect, onChange, 
     if (e.button !== 0) return;
     const isSelected = selectedIds.includes(overlay.id);
     if (e.shiftKey) {
-      e.stopPropagation();
-      onSelect(isSelected ? selectedIds.filter((id) => id !== overlay.id) : [...selectedIds, overlay.id]);
+      const toggled = isSelected ? selectedIds.filter((id) => id !== overlay.id) : [...selectedIds, overlay.id];
+      beginDrag(e, 'marquee', [], { kept: selectedIds, clicked: toggled });
+      return;
+    }
+    // Something that fills the page would leave no place to start selecting: it has to be clicked before moving it.
+    if (!isSelected && coversPage(overlay, canvasRatio)) {
+      beginDrag(e, 'marquee', [], { kept: [], clicked: [overlay.id] });
       return;
     }
     if (!isSelected) onSelect([overlay.id]);
@@ -86,8 +103,10 @@ function OverlayLayer({ overlays, canvasRatio, selectedIds, onSelect, onChange, 
     if (e.button !== 0) return;
     const kept = e.shiftKey ? selectedIds : [];
     onSelect(kept);
-    beginDrag(e, 'marquee', [], { kept });
+    beginDrag(e, 'marquee', [], { kept }, backgroundRef.current);
   }
+
+  useImperativeHandle(ref, () => ({ startMarquee: pressBackground }));
 
   function pressHandle(e, mode) {
     if (e.button === 0) beginDrag(e, mode, selection);
@@ -96,7 +115,7 @@ function OverlayLayer({ overlays, canvasRatio, selectedIds, onSelect, onChange, 
   function drawMarquee(drag, e) {
     const { rect } = drag;
     const span = (a, b, from, size) => {
-      const [low, high] = [Math.min(a, b), Math.max(a, b)].map((v) => Math.min(1, Math.max(0, (v - from) / size)));
+      const [low, high] = [(Math.min(a, b) - from) / size, (Math.max(a, b) - from) / size];
       return [low, (low + high) / 2, high];
     };
     const box = {
@@ -104,8 +123,12 @@ function OverlayLayer({ overlays, canvasRatio, selectedIds, onSelect, onChange, 
       y: span(drag.startY, e.clientY, rect.top, rect.height),
     };
     setMarquee(box);
-    const touched = overlays.filter((o) => boxesTouch(box, itemBox(o, canvasRatio))).map((o) => o.id);
-    onSelect([...new Set([...drag.kept, ...touched])]);
+    const touched = overlays.filter((o) => {
+      const own = itemBox(o, canvasRatio);
+      // What fills the page is always under the rectangle: only when it is all inside.
+      return coversPage(o, canvasRatio) ? boxContains(box, own) : boxesTouch(box, own);
+    });
+    onSelect([...new Set([...drag.kept, ...touched.map((o) => o.id)])]);
   }
 
   function moveSelection(drag, e) {
@@ -148,8 +171,10 @@ function OverlayLayer({ overlays, canvasRatio, selectedIds, onSelect, onChange, 
     dragRef.current = null;
     setGuides([]);
     setMarquee(null);
+    if (e?.type !== 'pointerup' || !drag || drag.moved) return;
+    if (drag.clicked) onSelect(drag.clicked);
     // A plain click on one of several selected items keeps only that one.
-    if (e?.type === 'pointerup' && drag?.mode === 'move' && !drag.moved && drag.items.length > 1) onSelect([drag.id]);
+    else if (drag.mode === 'move' && drag.items.length > 1) onSelect([drag.id]);
   }
 
   const dragEvents = { onPointerMove: onMove, onPointerUp: endDrag, onPointerCancel: endDrag };
@@ -167,7 +192,13 @@ function OverlayLayer({ overlays, canvasRatio, selectedIds, onSelect, onChange, 
 
   return (
     <div ref={layerRef} className="absolute inset-0">
-      <div data-testid="canvas-background" className="absolute inset-0 touch-none" onPointerDown={pressBackground} {...dragEvents} />
+      <div
+        ref={backgroundRef}
+        data-testid="canvas-background"
+        className="absolute inset-0 touch-none"
+        onPointerDown={pressBackground}
+        {...dragEvents}
+      />
       {overlays.map((overlay) => {
         const isSelected = selectedIds.includes(overlay.id);
         return (
